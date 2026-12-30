@@ -174,6 +174,18 @@ class HtmlExportOptions:
     allow_network_completion: bool = False
 
 
+CHAT_EXPORT_FORMATS = ("html", "json", "txt", "package", "pdf")
+
+
+@dataclass(frozen=True, slots=True)
+class PackageExportOptions:
+    """Options for per-conversation JSONL + local media ZIP packages."""
+
+    include_videos: bool = True
+    max_video_size_bytes: int = 100 * 1024 * 1024
+    allow_network_media: bool = False
+
+
 @dataclass(frozen=True, slots=True)
 class ExportRequest:
     conversations: tuple[Conversation, ...]
@@ -188,6 +200,46 @@ class ExportRequest:
     include_wechat_voice_text: bool = True
     start_timestamp: int = 0
     end_timestamp: int = 0
+    include_package: bool = False
+    package_options: PackageExportOptions = field(default_factory=PackageExportOptions)
+
+    @classmethod
+    def for_chat_format(
+        cls,
+        conversations: tuple[Conversation, ...],
+        output_dir: Path,
+        chat_format: str,
+        *,
+        html_options: HtmlExportOptions | None = None,
+        package_options: PackageExportOptions | None = None,
+        include_pdf_images: bool = False,
+        include_wechat_voice_text: bool = True,
+        start_timestamp: int = 0,
+        end_timestamp: int = 0,
+    ) -> "ExportRequest":
+        normalized = chat_format.strip().lower()
+        if normalized == "jsonl_package":
+            normalized = "package"
+        if normalized not in CHAT_EXPORT_FORMATS:
+            raise ValueError(f"不支持的聊天导出格式：{chat_format}")
+        return cls(
+            conversations=tuple(conversations),
+            output_dir=output_dir,
+            include_txt=normalized == "txt",
+            include_pdf=normalized == "pdf",
+            include_pdf_images=include_pdf_images if normalized == "pdf" else False,
+            include_jsonl=False,
+            include_json=normalized == "json",
+            include_html=normalized == "html",
+            html_options=html_options if html_options is not None else HtmlExportOptions(),
+            include_wechat_voice_text=include_wechat_voice_text,
+            start_timestamp=start_timestamp,
+            end_timestamp=end_timestamp,
+            include_package=normalized == "package",
+            package_options=(
+                package_options if package_options is not None else PackageExportOptions()
+            ),
+        )
 
 
 CHAT_FILE_CATEGORIES = frozenset(
@@ -216,6 +268,19 @@ class JsonlPackageRequest:
     allow_network_media: bool = False
     start_timestamp: int = 0
     end_timestamp: int = 0
+
+    @classmethod
+    def from_export_request(cls, request: ExportRequest) -> "JsonlPackageRequest":
+        options = request.package_options
+        return cls(
+            conversations=request.conversations,
+            output_dir=request.output_dir,
+            include_videos=options.include_videos,
+            max_video_size_bytes=options.max_video_size_bytes,
+            allow_network_media=options.allow_network_media,
+            start_timestamp=request.start_timestamp,
+            end_timestamp=request.end_timestamp,
+        )
 
 
 @dataclass(frozen=True, slots=True)

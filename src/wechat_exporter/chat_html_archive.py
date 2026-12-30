@@ -1088,6 +1088,7 @@ def _type_label(value: str) -> str:
         "contact_card": "名片",
         "call": "通话",
         "mini_program": "小程序",
+        "group_collection": "群收款",
         "red_packet": "红包",
         "transfer": "转账",
         "unknown": "其他",

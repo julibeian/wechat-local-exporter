@@ -453,8 +453,7 @@ def test_gui_restart_only_after_explicit_consent(app, tmp_path, monkeypatch, con
     if consent:
         drain_worker(app)
         assert calls == [False, True]
-        assert "wxid_B" in app.account_var.get()
-        assert "已确认" in app.account_var.get()
+        assert app.account_var.get() == "wxid******  ·  ✓ 已确认与当前微信进程一致"
     else:
         assert calls == [False]
 
@@ -471,10 +470,10 @@ def test_update_banner_and_offline_history_stay_inside_ui(app, monkeypatch):
     controller = app.updates
     controller.manager.result = CheckResult(
         "available",
-        "1.7.0",
+        "1.8.0",
         (
             Release(
-                "1.7.0",
+                "1.8.0",
                 "2026-09-01",
                 "新增功能\n<!-- wechat-exporter-target-sha256:" + "a" * 64 + " -->",
             ),
@@ -484,20 +483,20 @@ def test_update_banner_and_offline_history_stay_inside_ui(app, monkeypatch):
     assert controller.banner.winfo_manager() == "pack"
     controller.dismiss()
     assert controller.banner.winfo_manager() == ""
-    assert "1.7.0" in controller.status.get()
+    assert "1.8.0" in controller.status.get()
     controller.show()
     assert "新增功能" in controller.notes.get("1.0", "end")
     assert "target-sha256" not in controller.notes.get("1.0", "end")
     from wechat_exporter import __version__
     assert controller.dialog_current.get() == f"v{__version__}"
-    assert controller.dialog_latest.get() == "v1.7.0"
-    assert controller.release_heading.get() == "v1.7.0"
+    assert controller.dialog_latest.get() == "v1.8.0"
+    assert controller.release_heading.get() == "v1.8.0"
     assert controller.release_list.size() == 1
     controller.manager.result = CheckResult("unavailable")
     controller.refresh()
     assert controller.release_heading.get() == f"v{__version__}"
     assert controller.release_list.size() >= 2
-    assert "JSONL" in controller.notes.get("1.0", "end")
+    assert "MCP" in controller.notes.get("1.0", "end")
 
 
 def test_header_hides_update_status_and_exposes_github_link(app, monkeypatch):
@@ -511,8 +510,15 @@ def test_header_hides_update_status_and_exposes_github_link(app, monkeypatch):
 
     assert not hasattr(controller, "status_label")
     assert controller.github_link.cget("text") == "GitHub ↗"
+    assert controller.comment_link.cget("text") == "点此评论"
+    packed = controller.github_link.master.pack_slaves()
+    assert packed.index(controller.comment_link) == packed.index(controller.github_link) + 1
     assert controller.open_project() is True
-    assert opened == [(update_ui.PROJECT_URL, {"new": 2})]
+    assert controller.open_feedback() is True
+    assert opened == [
+        (update_ui.PROJECT_URL, {"new": 2}),
+        (update_ui.FEEDBACK_ISSUE_URL, {"new": 2}),
+    ]
 
 
 def test_version_dialog_uses_readable_two_pane_layout_at_minimum_size(app):
@@ -522,9 +528,9 @@ def test_version_dialog_uses_readable_two_pane_layout_at_minimum_size(app):
     app.root.update()
     controller.manager.result = CheckResult(
         "available",
-        "1.7.0",
+        "1.8.0",
         (
-            Release("1.7.0", "2026-09-03", "第一项。\n\n第二项。"),
+            Release("1.8.0", "2026-09-03", "第一项。\n\n第二项。"),
             Release("1.6.0", "2026-09-02", "旧版说明。"),
         ),
     )
@@ -575,10 +581,10 @@ def test_update_network_thread_does_not_block_tk(app):
 def prepare_quick_update(app, tmp_path, monkeypatch):
     controller = app.updates
     monkeypatch.setattr(update_ui, "installation_kind", lambda: "installer")
-    controller.manager.result = CheckResult("available", "1.7.0", (Release("1.7.0", "", "更新内容"),))
+    controller.manager.result = CheckResult("available", "1.8.0", (Release("1.8.0", "", "更新内容"),))
     payload = tmp_path / "update.exe"
     payload.write_bytes(b"new executable")
-    downloaded = DownloadedUpdate(payload, "a" * 64, "a" * 64, "1.7.0", "executable")
+    downloaded = DownloadedUpdate(payload, "a" * 64, "a" * 64, "1.8.0", "executable")
     downloads, staged, stopped = [], [], []
     def download(release, kind, **kwargs):
         downloads.append((release.version, kind))
@@ -600,7 +606,7 @@ def prepare_quick_update(app, tmp_path, monkeypatch):
 def test_update_icon_appears_after_github_and_survives_banner_dismissal(app, monkeypatch):
     controller = app.updates
     assert controller.update_button.winfo_manager() == ""
-    controller.manager.result = CheckResult("available", "1.7.0")
+    controller.manager.result = CheckResult("available", "1.8.0")
     controller.refresh()
     assert controller.update_button.winfo_manager() == "pack"
     assert controller.update_dot.winfo_manager() == "pack"
@@ -611,7 +617,7 @@ def test_update_icon_appears_after_github_and_survives_banner_dismissal(app, mon
     controller.dismiss()
     assert controller.banner.winfo_manager() == ""
     assert controller.update_button.winfo_manager() == "pack"
-    controller.manager.result = CheckResult("latest", "1.6.1")
+    controller.manager.result = CheckResult("latest", "1.7.0")
     controller.refresh()
     assert controller.update_button.winfo_manager() == ""
     assert controller.update_dot.winfo_manager() == ""
@@ -619,8 +625,8 @@ def test_update_icon_appears_after_github_and_survives_banner_dismissal(app, mon
 
 def test_browsing_history_keeps_latest_update_target_and_red_dot(app, tmp_path, monkeypatch):
     controller, downloads, staged, stopped, _ = prepare_quick_update(app, tmp_path, monkeypatch)
-    controller.manager.result = CheckResult("available", "1.7.0", (
-        Release("1.7.0", "", "新版说明"), Release("1.6.0", "", "历史说明"),
+    controller.manager.result = CheckResult("available", "1.8.0", (
+        Release("1.8.0", "", "新版说明"), Release("1.6.0", "", "历史说明"),
     ))
     controller.busy = lambda: True
     controller.show()
@@ -628,17 +634,17 @@ def test_browsing_history_keeps_latest_update_target_and_red_dot(app, tmp_path, 
     controller.release_list.selection_set(1)
     controller._release_selected()
     assert controller.release_heading.get() == "v1.6.0"
-    assert controller.download_button.cget("text") == "更新至 v1.7.0"
-    assert controller.dialog_state.get() == "可更新至 v1.7.0"
+    assert controller.download_button.cget("text") == "更新至 v1.8.0"
+    assert controller.dialog_state.get() == "可更新至 v1.8.0"
     assert controller.dialog_update_dot.winfo_manager() == "pack"
     assert str(controller.dialog_update_dot.cget("foreground")) == "#d93025"
     controller.download_button.invoke()
     controller.events.put(("progress", (12 * 1024**2, 76 * 1024**2)))
     controller._poll()
-    assert downloads == [("1.7.0", "installer")]
-    assert "v1.7.0" in controller.download_status.get()
+    assert downloads == [("1.8.0", "installer")]
+    assert "v1.8.0" in controller.download_status.get()
     assert not staged and not stopped
-    controller.manager.result = CheckResult("latest", "1.6.1")
+    controller.manager.result = CheckResult("latest", "1.7.0")
     controller.refresh()
     assert controller.dialog_update_dot.winfo_manager() == ""
     assert controller.download_button.instate(["disabled"])
@@ -650,23 +656,23 @@ def test_stale_download_cannot_install_an_old_version(app, tmp_path, monkeypatch
     controller.download = DownloadedUpdate(tmp_path / "old.exe", "b" * 64, "b" * 64, "1.6.0", "executable")
     controller.start_download()
     controller._poll()
-    assert downloads == [("1.7.0", "installer")]
-    assert controller.download.version == "1.7.0"
+    assert downloads == [("1.8.0", "installer")]
+    assert controller.download.version == "1.8.0"
     assert not staged and not stopped
 
 
 def test_rechecking_updates_replaces_the_previous_download_target(app, tmp_path, monkeypatch):
     controller, _, _, _, _ = prepare_quick_update(app, tmp_path, monkeypatch)
-    controller._target_version = "1.7.0"
-    controller.download = DownloadedUpdate(tmp_path / "old.exe", "b" * 64, "b" * 64, "1.7.0", "installer")
+    controller._target_version = "1.8.0"
+    controller.download = DownloadedUpdate(tmp_path / "old.exe", "b" * 64, "b" * 64, "1.8.0", "installer")
     controller.show()
-    controller.manager.result = CheckResult("available", "1.8.0", (Release("1.8.0", "", "最新说明"),))
+    controller.manager.result = CheckResult("available", "1.9.0", (Release("1.9.0", "", "最新说明"),))
     controller.active = True
     controller.events.put(("checked", controller.manager.result))
     controller._poll()
     assert controller.download is None
-    assert controller.download_button.cget("text") == "更新至 v1.8.0"
-    assert controller.update_button.cget("text") == "更新至 v1.8.0"
+    assert controller.download_button.cget("text") == "更新至 v1.9.0"
+    assert controller.update_button.cget("text") == "更新至 v1.9.0"
 
 
 def test_quick_update_click_downloads_then_hands_off_without_extra_confirmation(app, tmp_path, monkeypatch):
@@ -676,7 +682,7 @@ def test_quick_update_click_downloads_then_hands_off_without_extra_confirmation(
     controller.update_button.invoke()
     controller.dialog.destroy()
     controller._poll()
-    assert downloads == [("1.7.0", "installer")]
+    assert downloads == [("1.8.0", "installer")]
     assert len(staged) == 1
     assert stopped == []  # The independent helper must be ready before exiting.
     (plan_path.parent / "ready").touch()
@@ -690,7 +696,7 @@ def test_quick_update_waits_for_existing_work_then_installs_automatically(app, t
     controller.busy = lambda: busy[0]
     controller.update_button.invoke()
     controller._poll()
-    assert downloads == [("1.7.0", "installer")]
+    assert downloads == [("1.8.0", "installer")]
     assert staged == stopped == []
     assert "等待" in controller.download_status.get()
     assert controller.update_button.instate(["disabled"])
@@ -706,7 +712,7 @@ def test_quick_update_cached_notification_fetches_metadata_before_download(app, 
     controller, downloads, staged, stopped, plan_path = prepare_quick_update(app, tmp_path, monkeypatch)
     controller.busy = lambda: False
     complete = controller.manager.result
-    controller.manager.result = CheckResult("available", "1.7.0")
+    controller.manager.result = CheckResult("available", "1.8.0")
     checks = []
     def check(**kwargs):
         checks.append(kwargs)
@@ -717,7 +723,7 @@ def test_quick_update_cached_notification_fetches_metadata_before_download(app, 
     assert downloads == []
     controller._poll()
     assert checks == [{"automatic": False}]
-    assert downloads == [("1.7.0", "installer")]
+    assert downloads == [("1.8.0", "installer")]
     assert len(staged) == 1
 
 
@@ -1050,7 +1056,7 @@ def test_controls_fit_with_update_banner_at_supported_window_sizes(app, size):
     app.root.attributes("-alpha", 0)
     app.root.geometry(size)
     app.root.deiconify()
-    app.updates.manager.result = CheckResult("available", "1.7.0")
+    app.updates.manager.result = CheckResult("available", "1.8.0")
     app.updates.refresh()
     app.root.update()
     app._set_initial_sash()
@@ -1086,3 +1092,50 @@ def test_controls_fit_with_update_banner_at_supported_window_sizes(app, size):
             parent = child.master
             assert child.winfo_y() + child.winfo_height() <= parent.winfo_height(), (size, str(child))
             child = parent
+
+
+def test_only_requested_six_ui_adjustments(app, tmp_path, monkeypatch):
+    assert not hasattr(app, "version_var")
+    assert app.connect_button.cget("text") == "重新连接"
+    default_button = gui.ttk.Button(app.source_frame, text="重新连接")
+    try:
+        assert app.connect_button.winfo_reqwidth() < default_button.winfo_reqwidth()
+    finally:
+        default_button.destroy()
+    assert app.task_buttons["chat_files"].cget("text") == "文件批量下载"
+    assert app.task_buttons["moments"].cget("text") == "朋友圈"
+    texts = []
+    stack = [app.outer]
+    while stack:
+        widget = stack.pop()
+        stack.extend(widget.winfo_children())
+        try:
+            texts.append(str(widget.cget("text")))
+        except tk.TclError:
+            pass
+    assert "启动时自动尝试直接连接；若加载失败，请点击这里" in texts
+    assert "PDF" in texts
+    assert "PDF（旧版）" not in texts
+    assert not any("微信版本" in text for text in texts)
+
+    app.connection.connect = lambda **_kw: fake_service(tmp_path)
+    app._connect_clicked()
+    drain_worker(app)
+    assert app.account_var.get() == "wxid******  ·  ✓ 已确认与当前微信进程一致"
+    assert app._account_stars_label.cget("text") == "******"
+    assert int(app._account_stars_label.place_info()["y"]) > 0
+    assert app.connect_button.cget("text") == "重新连接"
+    default_button = gui.ttk.Button(app.source_frame, text="重新连接")
+    try:
+        assert app.connect_button.winfo_reqwidth() < default_button.winfo_reqwidth()
+    finally:
+        default_button.destroy()
+
+    cached = fake_service(tmp_path)
+    cached.using_saved_account_cache = True
+    app.connection.connect = lambda **_kw: cached
+    app._connect_clicked()
+    drain_worker(app)
+    assert app.account_var.get() == "wxid******  ·  ✓ 已从同账号本机缓存快速打开"
+    assert app._account_stars_label.cget("text") == "******"
+    assert int(app._account_stars_label.place_info()["y"]) > 0

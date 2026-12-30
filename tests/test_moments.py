@@ -568,3 +568,186 @@ def test_find_sns_image_by_size_matches_decrypted_cache(tmp_path) -> None:
     # 仅 totalSize 也能命中
     media_only_size = MomentMedia(total_size=len(original))
     assert resolver._find_sns_image_by_size(media_only_size) == cached
+
+
+def test_contact_moments_merges_encrypt_username_and_user_top_pins(tmp_path) -> None:
+    workspace = DecryptedWorkspace(
+        tmp_path / "encrypted",
+        DatabaseKeys({"contact\\contact.db": b"c" * 32, "sns\\sns.db": b"s" * 32}),
+    )
+    contact_path = workspace.decrypted_path("contact\\contact.db")
+    contact_path.parent.mkdir(parents=True)
+    c_con = sqlite3.connect(contact_path)
+    c_con.execute(
+        "CREATE TABLE contact(username TEXT, encrypt_username TEXT, remark TEXT, nick_name TEXT, alias TEXT, verify_flag INTEGER, delete_flag INTEGER, local_type INTEGER)"
+    )
+    friend_id = "wx" + "id_friend01"
+    enc_id = "v3_020b_synthetic_ticket@stranger"
+    c_con.execute(
+        "INSERT INTO contact VALUES(?,?,?,?,?,?,?,?)",
+        (friend_id, enc_id, "好友甲", "甲", "", 0, 0, 1),
+    )
+    c_con.commit()
+    c_con.close()
+
+    sns_path = workspace.decrypted_path("sns\\sns.db")
+    sns_path.parent.mkdir(parents=True)
+    s_con = sqlite3.connect(sns_path)
+    s_con.execute(
+        "CREATE TABLE SnsTimeLine(tid INTEGER PRIMARY KEY, user_name TEXT, content TEXT)"
+    )
+    s_con.execute(
+        "CREATE TABLE SnsUserTimeLineBreakFlagV2(tid INTEGER, tid_heigh_bit INTEGER, tid_low_bit INTEGER, break_flag INTEGER, user_name TEXT)"
+    )
+    old_signed_tid = -3636230931029806511
+    old_unsigned_id = str(old_signed_tid & ((1 << 64) - 1))
+    s_con.executemany(
+        "INSERT INTO SnsTimeLine VALUES(?,?,?)",
+        [
+            (
+                1001,
+                friend_id,
+                f"<SnsDataItem><id>1001</id><username>{friend_id}</username><createTime>1780000200</createTime><isTop>0</isTop><contentDesc>新动态</contentDesc></SnsDataItem>",
+            ),
+            (
+                old_signed_tid,
+                enc_id,
+                f"<SnsDataItem><id>{old_unsigned_id}</id><username>{enc_id}</username><createTime>1760000100</createTime><isTop>0</isTop><contentDesc>加密ID动态</contentDesc></SnsDataItem>",
+            ),
+        ],
+    )
+    # Mark old post as pinned via WeChat 4 `_user_top` row even though XML says `<isTop>0</isTop>`.
+    s_con.execute(
+        "INSERT INTO SnsUserTimeLineBreakFlagV2 VALUES(?,?,?,?,?)",
+        (old_signed_tid, 0, 0, 0, f"{friend_id}_user_top"),
+    )
+    s_con.commit()
+    s_con.close()
+
+    account = AccountLocation(tmp_path / "account", "wx" + "id_self", "test")
+    archive = WeChatArchive(account, workspace)
+    archive.load_metadata()
+    moments = archive.contact_moments(Conversation(friend_id, "好友甲"))
+
+    assert [item.content for item in moments] == ["加密ID动态", "新动态"]
+    assert moments[0].is_pinned is True
+    assert moments[0].post_id == old_unsigned_id
+    assert moments[1].is_pinned is False
+    workspace.close()
+
+
+def test_contact_moments_refreshes_live_sns_db_on_in_place_wal_shm_change(
+    tmp_path, monkeypatch
+) -> None:
+    import shutil
+    from wechat_exporter import database_cache
+    from wechat_exporter.database_cache import PersistentDecryptedWorkspace
+
+    db_dir = tmp_path / "account" / "db_storage"
+    sns_source = db_dir / "sns" / "sns.db"
+    sns_source.parent.mkdir(parents=True)
+    sns_source.write_bytes(b"db-v1" + b"\x00" * 4091)
+    wal_source = Path(str(sns_source) + "-wal")
+    shm_source = Path(str(sns_source) + "-shm")
+    # Pre-allocated fixed-size WAL/SHM files matching WeChat 4 WCDB behavior.
+    wal_source.write_bytes(b"\x37\x7f\x06\x82" + b"\x01" * 4092)
+    shm_source.write_bytes(b"\x01" + b"\x00" * 47)
+
+    friend_id = "wx" + "id_live"
+    version = {"count": 1}
+
+    def write_sns_sqlite(destination: Path, count: int) -> None:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(destination)
+        con.execute("CREATE TABLE SnsTimeLine(tid INTEGER PRIMARY KEY, user_name TEXT, content TEXT)")
+        for idx in range(1, count + 1):
+            con.execute(
+                "INSERT INTO SnsTimeLine VALUES(?,?,?)",
+                (
+                    idx,
+                    friend_id,
+                    f"<SnsDataItem><id>{idx}</id><username>{friend_id}</username><createTime>{1780000000 + idx}</createTime><contentDesc>动态{idx}</contentDesc></SnsDataItem>",
+                ),
+            )
+        con.commit()
+        con.close()
+
+    def fake_snapshot(source: Path, destination: Path):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, destination)
+        return Path(str(destination) + "-wal"), database_cache.database_source_signature(source)
+
+    def fake_decrypt(_source: Path, destination: Path, _key: bytes):
+        write_sns_sqlite(destination, version["count"])
+
+    monkeypatch.setattr(database_cache, "copy_consistent_database_snapshot", fake_snapshot)
+    monkeypatch.setattr(database_cache, "decrypt_database", fake_decrypt)
+    monkeypatch.setattr(database_cache, "apply_wal", lambda *_a, **_kw: 0)
+
+    ws = PersistentDecryptedWorkspace(
+        db_dir,
+        DatabaseKeys({"sns\\sns.db": b"s" * 32}),
+        tmp_path / "cache",
+        identity="acct-live",
+    )
+    ws.prepare()
+    account = AccountLocation(tmp_path / "account", "wx" + "id_self", "test")
+    archive = WeChatArchive(account, ws)
+    conv = Conversation(friend_id, "好友乙")
+
+    assert len(archive.contact_moments(conv)) == 1
+    assert ws.refreshed_count == 1
+
+    # Simulate WeChat updating pre-allocated SHM header in place while keeping
+    # identical file sizes and mtime_ns on db and wal files.
+    orig_db_stat = sns_source.stat()
+    orig_wal_stat = wal_source.stat()
+    version["count"] = 4
+    shm_source.write_bytes(b"\x02" + b"\x00" * 47)
+    import os
+    os.utime(sns_source, ns=(orig_db_stat.st_atime_ns, orig_db_stat.st_mtime_ns))
+    os.utime(wal_source, ns=(orig_wal_stat.st_atime_ns, orig_wal_stat.st_mtime_ns))
+
+    refreshed = archive.contact_moments(conv)
+    assert len(refreshed) == 4
+    assert ws.refreshed_count == 2
+    ws.close()
+
+
+def test_moments_export_warns_when_break_flag_indicates_unsynced_history(tmp_path) -> None:
+    workspace = DecryptedWorkspace(
+        tmp_path / "encrypted",
+        DatabaseKeys({"sns\\sns.db": b"s" * 32}),
+    )
+    sns_path = workspace.decrypted_path("sns\\sns.db")
+    sns_path.parent.mkdir(parents=True)
+    friend_id = "wx" + "id_gap"
+    con = sqlite3.connect(sns_path)
+    con.execute("CREATE TABLE SnsTimeLine(tid INTEGER PRIMARY KEY, user_name TEXT, content TEXT)")
+    con.execute(
+        "CREATE TABLE SnsUserTimeLineBreakFlagV2(tid INTEGER, tid_heigh_bit INTEGER, tid_low_bit INTEGER, break_flag INTEGER, user_name TEXT)"
+    )
+    con.execute(
+        "INSERT INTO SnsTimeLine VALUES(?,?,?)",
+        (
+            1,
+            friend_id,
+            f"<SnsDataItem><id>1</id><username>{friend_id}</username><createTime>1780000000</createTime><contentDesc>唯一一条</contentDesc></SnsDataItem>",
+        ),
+    )
+    con.execute(
+        "INSERT INTO SnsUserTimeLineBreakFlagV2 VALUES(?,?,?,?,?)",
+        (1, 0, 0, 1, friend_id),
+    )
+    con.commit()
+    con.close()
+
+    account = AccountLocation(tmp_path / "account", "wx" + "id_self", "test")
+    service = ExporterService(account)
+    service.archive = WeChatArchive(account, workspace)
+    result = service.export_moments_archive(
+        Conversation(friend_id, "好友丙"),
+        tmp_path / "exports",
+    )
+    assert any("未同步完的历史分段" in warning for warning in result.warnings)
+    workspace.close()

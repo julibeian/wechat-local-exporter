@@ -24,6 +24,10 @@ SENSITIVE_TEXT = (
     re.compile(r"(?i)/(?:home|Users)/(?!(?:sample|example|test)/)[a-z0-9_.-]+/"),
     re.compile(r"\bwxid_[a-z0-9]{12,}(?:_[a-z0-9]{4,})?\b"),
     re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,})\b"),
+    re.compile(
+        "\u5bb6\u6559" + "|tutor" + "-filter" + "|2531" + "797066" + "|qiu" + "kaike",
+        re.I,
+    ),
 )
 
 

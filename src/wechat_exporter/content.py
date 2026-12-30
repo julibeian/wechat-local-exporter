@@ -46,6 +46,16 @@ _CHAT_HISTORY_ITEM_LABELS = {
 
 _ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 WECHAT_VOICE_TEXT_PREFIX = "[微信语音转文字] "
+_UPGRADE_PLACEHOLDERS = frozenset({"请升级后查看", "请升级微信后查看"})
+_WCPAY_TITLE_TAGS = (
+    "receivertitle",
+    "sendertitle",
+    "title",
+    "wording",
+    "pay_memo",
+    "des",
+    "feedesc",
+)
 
 
 def decode_database_content(message_content: object, compress_content: object = None) -> str:
@@ -144,7 +154,14 @@ def parse_message_text(local_type: int, raw_content: str) -> str:
         elif not content.startswith("<"):
             detail = re.sub(r"^(?:\d+\s+){3,}", "", content).strip()
         return _labeled_item("[通话]", detail)
-    if local_type in (8594229559345, 8589934592049):
+    if local_type == 8594229559345:
+        is_group_collection = _is_group_collection_payload(local_type, content)
+        label = "[群收款]" if is_group_collection else "[红包]"
+        detail = _extract_wcpay_title(content)
+        if not detail and not content.lstrip().startswith("<"):
+            detail = _strip_xml(content)
+        return _labeled_item(label, detail)
+    if local_type == 8589934592049:
         label = TYPE_LABELS[local_type]
         detail = _first_xml_value(
             content,
@@ -157,9 +174,8 @@ def parse_message_text(local_type: int, raw_content: str) -> str:
                 "feedesc",
             ),
         )
-        if not detail:
-            stripped = _strip_xml(content)
-            detail = stripped if stripped != content or not content.startswith("<") else ""
+        if not detail and not content.lstrip().startswith("<"):
+            detail = _strip_xml(content)
         return _labeled_item(label, detail)
     if local_type in (10000, 10002):
         replacement = _first_xml_value(content, ("replacemsg",))
@@ -334,9 +350,23 @@ def extract_message_details(local_type: int, raw_content: str) -> dict[str, obje
             details["cover_urls"] = cover_urls
         return details or None
 
+    if local_type == 8594229559345:
+        visible_text = parse_message_text(local_type, content)
+        detail = _extract_wcpay_title(content)
+        if _is_group_collection_payload(local_type, content):
+            details = {
+                "kind": "group_collection",
+                "visible_text": visible_text,
+                "scene_text": _first_xml_value(content, ("scenetext",)) or "群收款",
+            }
+            _put(details, "title", detail)
+            return details
+        details = {"visible_text": visible_text} if visible_text else {}
+        _put(details, "status_text", detail)
+        return details or None
+
     if local_type in (
         50,
-        8594229559345,
         8589934592049,
         10000,
         10002,
@@ -363,9 +393,33 @@ def extract_message_details(local_type: int, raw_content: str) -> dict[str, obje
     return None
 
 
+def _is_group_collection_payload(local_type: int, raw_content: str) -> bool:
+    if not raw_content:
+        return False
+    is_aa_type = local_type == 8594229559345 or (
+        local_type == 49 and _first_xml_value(raw_content, ("type",)) == "2001"
+    )
+    if not is_aa_type:
+        return False
+    return bool(
+        re.search(r"<newaa\b", raw_content, re.I)
+        or _first_xml_value(raw_content, ("scenetext",)) == "群收款"
+    )
+
+
+def _extract_wcpay_title(content: str) -> str:
+    for tag in _WCPAY_TITLE_TAGS:
+        value = _first_xml_value(content, (tag,))
+        if value and value not in _UPGRADE_PLACEHOLDERS:
+            return value
+    return ""
+
+
 def app_message_semantic_type(local_type: int, raw_content: str) -> str | None:
     """Refine known app-card subtypes while leaving uncertain values alone."""
 
+    if _is_group_collection_payload(local_type, raw_content):
+        return "group_collection"
     if local_type == 154618822705:
         return "mini_program"
     if local_type != 49:
@@ -603,17 +657,20 @@ def _first_xml_value(content: str, names: tuple[str, ...]) -> str:
         return ""
     normalized = html.unescape(content).replace("\x00", "")
     for name in names:
-        match = re.search(fr"<{name}>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?</{name}>", normalized, re.I)
-        if match:
-            return _clean_text(html.unescape(match.group(1)))
+        for match in re.finditer(fr"<{name}>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?</{name}>", normalized, re.I):
+            cleaned = _clean_text(html.unescape(match.group(1)))
+            if cleaned:
+                return cleaned
     try:
         root = ElementTree.fromstring(normalized)
     except ElementTree.ParseError:
         return ""
     for name in names:
-        node = root.find(f".//{name}")
-        if node is not None and node.text:
-            return _clean_text(node.text)
+        for node in root.findall(f".//{name}"):
+            if node.text:
+                cleaned = _clean_text(node.text)
+                if cleaned:
+                    return cleaned
     return ""
 
 

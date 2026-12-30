@@ -39,6 +39,7 @@ from .models import (
     ExportWorkload,
     JsonlPackageRequest,
     Message,
+    PackageExportOptions,
     PdfImage,
 )
 from .windows import list_wechat_processes
@@ -55,6 +56,18 @@ class RestartRequired(RuntimeError):
 
 class ExportCancelled(RuntimeError):
     """Raised after a user-cancelled export has removed its new artifacts."""
+
+
+def _merge_package_result(primary: ExportResult, package_result: ExportResult) -> ExportResult:
+    """Combine package ZIP outputs into a primary chat export result."""
+    primary.files.extend(package_result.files)
+    primary.file_conversations.update(package_result.file_conversations)
+    primary.file_categories.update(package_result.file_categories)
+    for key, count in package_result.message_counts.items():
+        primary.message_counts.setdefault(key, count)
+    primary.warnings.extend(package_result.warnings)
+    primary.duration_seconds += package_result.duration_seconds
+    return primary
 
 
 class ExporterService:
@@ -132,10 +145,12 @@ class ExporterService:
         keys = cache.load_keys(self.targets)
         if keys is not None:
             return keys
-        # Upgrades add an optional avatar database. Older validated message
-        # caches must still open; the next live key capture includes avatars.
-        core = [target for target in self.targets
-                if target.relative_path.lower() != "head_image\\head_image.db"]
+        # Avatars stay optional so older validated caches do not force an extra restart.
+        core = [
+            target
+            for target in self.targets
+            if target.relative_path.lower() != "head_image\\head_image.db"
+        ]
         return cache.load_keys(core) if len(core) != len(self.targets) else None
 
     def connect_during_wechat_start(
@@ -259,7 +274,17 @@ class ExporterService:
             raise RuntimeError("请先读取会话")
         if request.include_jsonl:
             raise ValueError("JSONL 已改为 AI 完整资料包，请使用高级资料包导出。")
-        selected_formats = sum(
+        if request.include_package:
+            if not request.conversations:
+                raise ValueError("请至少选择一个联系人或群聊。")
+            if any(conversation.is_self for conversation in request.conversations):
+                raise ValueError("“我自己”只用于朋友圈归档，不能导出聊天资料包。")
+            if (
+                request.package_options.include_videos
+                and request.package_options.max_video_size_bytes <= 0
+            ):
+                raise ValueError("包含视频时，单个视频最大体积必须大于 0。")
+        primary_formats = sum(
             (
                 request.include_json,
                 request.include_txt,
@@ -267,12 +292,19 @@ class ExporterService:
                 request.include_html,
             )
         )
-        if selected_formats != 1:
+        if request.include_package and primary_formats == 0:
+            return self._export_jsonl_package(
+                JsonlPackageRequest.from_export_request(request),
+                progress=progress,
+                cancelled=cancelled,
+            )
+        if primary_formats != 1:
             raise ValueError("普通聊天每次只能选择 HTML、JSON、TXT、PDF 中的一种格式。")
         if any(conversation.is_self for conversation in request.conversations):
             raise ValueError("“我自己”只用于朋友圈归档，不能导出聊天记录。")
         started_at = time.perf_counter()
         _raise_if_cancelled(cancelled)
+        self._refresh_message_shards()
         if progress:
             progress("正在统计聊天消息数量...", 0.0)
         workload = self.archive.export_workload(
@@ -282,13 +314,26 @@ class ExporterService:
         )
         _raise_if_cancelled(cancelled)
         if request.include_html:
-            return self._export_chat_html(
+            html_result = self._export_chat_html(
                 request,
                 workload=workload,
                 started_at=started_at,
                 progress=progress,
                 cancelled=cancelled,
             )
+            if not request.include_package:
+                return html_result
+            try:
+                package_result = self._export_jsonl_package(
+                    JsonlPackageRequest.from_export_request(request),
+                    progress=progress,
+                    cancelled=cancelled,
+                )
+            except BaseException:
+                for entrypoint in reversed(html_result.files):
+                    _remove_cancelled_tree(entrypoint.parent)
+                raise
+            return _merge_package_result(html_result, package_result)
         total_messages = workload.message_count
         completed_messages = 0
         progress_step = max(1, total_messages // 200)
@@ -484,7 +529,18 @@ class ExporterService:
                 f"实际用时 {format_duration(result.duration_seconds)}",
                 1.0,
             )
-        return result
+        if not request.include_package:
+            return result
+        try:
+            package_result = self._export_jsonl_package(
+                JsonlPackageRequest.from_export_request(request),
+                progress=progress,
+                cancelled=cancelled,
+            )
+        except BaseException:
+            _cleanup_cancelled_files(created_files, created_directories)
+            raise
+        return _merge_package_result(result, package_result)
 
     def _export_chat_html(
         self,
@@ -751,6 +807,7 @@ class ExporterService:
 
         started_at = time.perf_counter()
         _raise_if_cancelled(cancelled)
+        self._refresh_message_shards()
         created_directories: list[Path] = []
         created_files: list[Path] = []
         _mkdir_tracked(request.output_dir, created_directories)
@@ -874,6 +931,7 @@ class ExporterService:
 
         started_at = time.perf_counter()
         _raise_if_cancelled(cancelled)
+        self._refresh_message_shards()
         created_directories: list[Path] = []
         created_files: list[Path] = []
         _mkdir_tracked(request.output_dir, created_directories)
@@ -1100,6 +1158,12 @@ class ExporterService:
                 "朋友圈范围：已导出当前账号本机已同步且仍可见的全部记录；"
                 "微信尚未同步到本机的更早内容无法离线导出。"
             )
+        has_gap = getattr(self.archive, "has_moments_sync_gap", None)
+        if callable(has_gap) and has_gap(conversation):
+            result.warnings.append(
+                f"检测到本机朋友圈存在未同步完的历史分段：当前已导出本机已缓存的 {len(moments)} 条动态；"
+                "若微信中还能看到更早的朋友圈，请在该联系人的朋友圈页面继续向下滚动加载后直接再次点击导出（无需重新连接）。"
+            )
         requested = resolver.stats.requested
         if requested:
             result.warnings.append(
@@ -1130,6 +1194,21 @@ class ExporterService:
                 1.0,
             )
         return result
+
+    def _refresh_message_shards(self) -> None:
+        workspace = getattr(self, "workspace", None)
+        if workspace is None:
+            return
+        refresh_fn = getattr(workspace, "refresh_if_changed", None)
+        if not callable(refresh_fn):
+            return
+        shards = [
+            path
+            for path in workspace.keys.paths()
+            if path.lower().startswith("message\\message_")
+        ]
+        if shards:
+            refresh_fn(shards)
 
     def export_moments_pdf(
         self,

@@ -14,16 +14,29 @@ import time
 
 from . import __version__
 from .config import LocalConfig
-from .connection import ConnectionManager
 from .errors import UserFacingError, user_message
 from .history import append_export_history
 from .instance_control import claim_headless_instance
 from .models import (
     CHAT_FILE_CATEGORIES, ChatFileExportRequest, Conversation, ExportRequest,
-    HtmlExportOptions, JsonlPackageRequest,
+    HtmlExportOptions, JsonlPackageRequest, PackageExportOptions,
 )
-from .service import ExportCancelled, RestartRequired
 from .windows import discover_accounts, list_wechat_processes, read_wechat_version
+
+
+def __getattr__(name: str):
+    if name == "ConnectionManager":
+        from .connection import ConnectionManager
+
+        return ConnectionManager
+    raise AttributeError(name)
+
+
+def _service_error_types():
+    service_mod = sys.modules.get("wechat_exporter.service")
+    if service_mod is None:
+        return (), ()
+    return (service_mod.RestartRequired,), (service_mod.ExportCancelled,)
 
 
 SCHEMA_VERSION = 1
@@ -61,6 +74,80 @@ def build_parser() -> JsonArgumentParser:
         ("diagnose", "只读检测微信版本、进程及数据目录"), ("accounts", "列出本机数据账号"),
     ):
         commands.add_parser(name, help=help_text)
+    status_cmd = commands.add_parser("status", help="毫秒级检测锁死通道与密钥缓存是否就绪（无互斥锁）")
+    status_cmd.add_argument("--account", help="可选预期账号 ID")
+    chats_cmd = commands.add_parser("chats", help="零落盘秒级列出稳定会话 ID（支持托盘驻留时并发查询）")
+    chats_cmd.add_argument("--account", help="可选预期账号 ID")
+    chats_cmd.add_argument("--query", help="按备注/昵称/微信号/ID 匹配")
+    chats_cmd.add_argument("--type", choices=("all", "group", "contact"), default="all")
+    chats_cmd.add_argument("--days", type=_positive, help="仅看最近 N 天活跃会话")
+    chats_cmd.add_argument("--since", help="起始日期 YYYY-MM-DD 或 ISO 8601")
+    chats_cmd.add_argument("--limit", type=_positive, default=50, help="返回上限（1-2000）")
+    chats_cmd.add_argument("--include-self", action="store_true", help="包含本人条目")
+    chats_cmd.add_argument("--with-preview", action="store_true", help="附带最近一条消息摘要")
+    pull_cmd = commands.add_parser("pull", help="零落盘拉取紧凑消息流（支持增量 cursor 游标）")
+    pull_cmd.add_argument("--account", help="可选预期账号 ID")
+    pull_sel = pull_cmd.add_mutually_exclusive_group(required=True)
+    pull_sel.add_argument("--chat", "--conversation", dest="chat", help="精确会话 ID")
+    pull_sel.add_argument("--query", help="按会话名称或 ID 匹配单个会话")
+    pull_cmd.add_argument("--since", help="开始日期 YYYY-MM-DD 或 ISO 8601")
+    pull_cmd.add_argument("--until", help="结束日期（包含整天）或 ISO 8601")
+    pull_cmd.add_argument("--days", type=_positive, help="最近 N 天")
+    pull_cmd.add_argument("--cursor", help="上次返回的 next_cursor，增量拉取后续消息")
+    pull_cmd.add_argument("--limit", type=_positive, default=100, help="返回上限（1-1000）")
+    pull_cmd.add_argument("--order", choices=("tail", "asc"), default="tail", help="tail 取最新 N 条并正序返回")
+    pull_cmd.add_argument("--type", dest="types", action="append", help="按消息类型过滤，可重复")
+    pull_cmd.add_argument("--sender", help="按发送人 ID/姓名过滤")
+    pull_cmd.add_argument("--include-system", action="store_true", help="包含系统提示消息")
+    find_cmd = commands.add_parser("find", help="零落盘流式关键词检索（支持上下文窗口）")
+    find_cmd.add_argument("--account", help="可选预期账号 ID")
+    find_cmd.add_argument("--q", "--query", dest="keyword", required=True, help="关键词（空格分隔多词 AND）")
+    find_cmd.add_argument("--chat", "--conversation", dest="chat", help="限定单个会话 ID")
+    find_cmd.add_argument("--type", choices=("all", "group", "contact"), default="all")
+    find_cmd.add_argument("--msg-type", dest="msg_types", action="append", help="消息类型过滤，可重复")
+    find_cmd.add_argument("--since", help="开始日期 YYYY-MM-DD 或 ISO 8601")
+    find_cmd.add_argument("--until", help="结束日期（包含整天）或 ISO 8601")
+    find_cmd.add_argument("--days", type=_positive, help="最近 N 天")
+    find_cmd.add_argument("--context", type=int, default=0, help="每条命中附带前后上下文条数（0-10）")
+    find_cmd.add_argument("--limit", type=_positive, default=30, help="命中上限（1-500）")
+    find_cmd.add_argument("--max-chats", type=_positive, default=50, help="最多扫描活跃会话数（1-500）")
+    digest_cmd = commands.add_parser("digest", help="单次扫描返回会话统计摘要、文件与链接清单")
+    digest_cmd.add_argument("--account", help="可选预期账号 ID")
+    digest_sel = digest_cmd.add_mutually_exclusive_group(required=True)
+    digest_sel.add_argument("--chat", "--conversation", dest="chat", help="精确会话 ID")
+    digest_sel.add_argument("--query", help="按会话名称或 ID 匹配单个会话")
+    digest_cmd.add_argument("--since", help="开始日期 YYYY-MM-DD 或 ISO 8601")
+    digest_cmd.add_argument("--until", help="结束日期（包含整天）或 ISO 8601")
+    digest_cmd.add_argument("--days", type=_positive, help="最近 N 天")
+    extract_cmd = commands.add_parser("extract", help="按 message_id 精确提取/解密单个附件、图片或视频")
+    extract_cmd.add_argument("--account", help="可选预期账号 ID")
+    extract_cmd.add_argument("--chat", "--conversation", dest="chat", required=True, help="精确会话 ID")
+    extract_cmd.add_argument("--msg", dest="message_ids", action="append", required=True, help="message_id，可重复")
+    extract_cmd.add_argument("--out", "--output", dest="output", type=Path, required=True, help="输出目录")
+    extract_cmd.add_argument("--allow-network-media", action="store_true", help="允许补全缺失表情/媒体")
+    extract_cmd.add_argument("--max-file-mb", type=_positive, default=500, help="单文件大小上限，默认 500 MB")
+    get_cmd = commands.add_parser("get", help="高速中转导出：秒出 json(快速)/full(完整解包)/html/txt/package/pdf")
+    get_cmd.add_argument("--account", help="可选预期账号 ID")
+    get_sel = get_cmd.add_mutually_exclusive_group(required=True)
+    get_sel.add_argument("--chat", "--conversation", dest="chat", help="精确会话 ID")
+    get_sel.add_argument("--query", help="按会话名称或 ID 匹配单个会话")
+    get_cmd.add_argument("--format", dest="fmt", choices=("json", "full", "html", "txt", "package", "pdf"), default="json")
+    get_cmd.add_argument("--days", type=_positive, help="最近 N 天")
+    get_cmd.add_argument("--since", help="开始日期 YYYY-MM-DD 或 ISO 8601")
+    get_cmd.add_argument("--until", help="结束日期（包含整天）或 ISO 8601")
+    get_cmd.add_argument("--out", "--output", dest="output", type=Path, help="可选输出目录（留空写入默认缓存目录）")
+    get_cmd.add_argument("--include-videos", action="store_true", help="html/full/package 收录本机视频")
+    get_cmd.add_argument("--include-files", action="store_true", help="html 收录本机文件实体")
+    get_cmd.add_argument("--pdf-images", action="store_true", help="pdf 收录本机图片")
+    get_cmd.add_argument("--max-file-mb", type=_positive, default=100, help="单个视频大小上限，默认 100 MB")
+    get_cmd.add_argument("--allow-network-media", action="store_true", help="允许补全缺失表情/封面")
+    mcp_cmd = commands.add_parser("mcp", help="以零依赖 stdio MCP Server 模式运行")
+    mcp_cmd.add_argument("--account", help="可选预期账号 ID")
+    setup_cmd = commands.add_parser("agent-setup", help="生成锁死通道锚点 agent-channel.json、wce 入口与 SKILL.md")
+    setup_cmd.add_argument("--target-dir", type=Path, help="SKILL.md 与 mcp-config.json 输出目录")
+    setup_cmd.add_argument("--skill-dir", dest="skill_dirs", type=Path, action="append", default=[], help="额外复制 SKILL.md 的目录，可重复")
+    setup_cmd.add_argument("--no-auto-skills", action="store_true", help="不自动同步 SKILL.md 到本机已安装的 Agent 技能目录")
+    setup_cmd.add_argument("--no-registry", action="store_true", help="不写入当前用户 HKCU App Paths / PATH")
     connect = commands.add_parser("connect", help="验证连接；首次连接可显式允许重启微信")
     _connection_options(connect)
     conversations = commands.add_parser("conversations", help="列出稳定会话 ID，供后续导出使用")
@@ -89,9 +176,10 @@ def build_parser() -> JsonArgumentParser:
             command.add_argument("--since", help="开始日期 YYYY-MM-DD 或 ISO 8601 时间")
             command.add_argument("--until", help="结束日期（包含整天）或 ISO 8601 时间")
         if name == "export":
-            command.add_argument("--format", choices=("json", "txt", "html", "pdf"), default="json")
+            command.add_argument("--format", choices=("json", "txt", "html", "pdf", "package"), default="json")
             command.add_argument("--pdf-images", action="store_true", help="PDF 收录本机图片")
             command.add_argument("--include-files", action="store_true", help="HTML 收录本机文件实体")
+            command.add_argument("--max-file-mb", type=_positive, default=None, help="AI 资料包单视频大小上限（MB，仅 --format package 可用）")
         if name in ("export", "package"):
             command.add_argument("--include-videos", action="store_true", help="HTML / AI 资料包收录本机视频")
             command.add_argument("--allow-network-media", action="store_true", help="允许补全本机缺失的表情等资源")
@@ -146,8 +234,12 @@ def _validate_task(args) -> None:
     if args.command == "export":
         if args.pdf_images and args.format != "pdf":
             raise CliError("INVALID_OPTION", "--pdf-images 仅适用于 PDF。")
-        if (args.include_videos or args.include_files or args.allow_network_media) and args.format != "html":
-            raise CliError("INVALID_OPTION", "普通聊天的媒体选项仅适用于 HTML；JSONL 媒体包请用 package。")
+        if args.include_files and args.format != "html":
+            raise CliError("INVALID_OPTION", "--include-files 仅适用于 HTML。")
+        if (args.include_videos or args.allow_network_media) and args.format not in ("html", "package"):
+            raise CliError("INVALID_OPTION", "普通聊天的媒体选项仅适用于 HTML 或 AI 资料包（--format package）。")
+        if getattr(args, "max_file_mb", None) is not None and args.format != "package":
+            raise CliError("INVALID_OPTION", "--max-file-mb 在 export 中仅适用于 --format package。")
     if args.command == "moments" and args.type == "group":
         raise CliError("INVALID_OPTION", "朋友圈归档不支持群聊。")
 
@@ -265,16 +357,23 @@ def _conversation_record(item: Conversation) -> dict:
 
 
 def _error_record(error: BaseException) -> dict:
+    from .agent_bus import FastQueryError, KeyNotReadyError
+
+    restart_types, cancelled_types = _service_error_types()
     if isinstance(error, CliError):
         result = {"code": error.code, "message": str(error)}
         if error.action:
             result["action"] = error.action
         return result
-    if isinstance(error, RestartRequired):
+    if isinstance(error, KeyNotReadyError):
+        return {"code": "KEY_NOT_READY", "message": str(error), "action": "connect --allow-restart"}
+    if isinstance(error, FastQueryError):
+        return {"code": error.code, "message": str(error), **error.extra}
+    if restart_types and isinstance(error, restart_types):
         return {"code": "CONNECTION_REQUIRED", "message": str(error), "action": "connect --allow-restart"}
     if isinstance(error, UserFacingError):
         return {"code": "LOGIN_REQUIRED", "message": str(error), "action": "complete_wechat_login"}
-    if isinstance(error, (ExportCancelled, KeyboardInterrupt)):
+    if isinstance(error, (*cancelled_types, KeyboardInterrupt)):
         return {"code": "CANCELLED", "message": "任务已取消；已完成的其他会话保留。"}
     if isinstance(error, ValueError):
         return {"code": "EXPORT_REJECTED", "message": str(error)}
@@ -310,6 +409,20 @@ def _export_one(service, args, conversation: Conversation, progress, cancelled):
     selection = (conversation,)
     dates = {"start_timestamp": args.start_timestamp, "end_timestamp": args.end_timestamp}
     if args.command == "export":
+        if args.format == "package":
+            request = ExportRequest(
+                selection,
+                args.output,
+                include_txt=False,
+                include_package=True,
+                package_options=PackageExportOptions(
+                    include_videos=args.include_videos,
+                    max_video_size_bytes=(getattr(args, "max_file_mb", None) or 100) * 1024**2,
+                    allow_network_media=args.allow_network_media,
+                ),
+                **dates,
+            )
+            return service.export(request, progress=progress, cancelled=cancelled)
         request = ExportRequest(
             selection, args.output, include_txt=args.format == "txt", include_json=args.format == "json",
             include_html=args.format == "html", include_pdf=args.format == "pdf", include_pdf_images=args.pdf_images,
@@ -368,7 +481,8 @@ def _run_exports(service, args, jobs, progress) -> tuple[dict, int]:
                 except (Exception, KeyboardInterrupt) as error:
                     item.update(status="failed", error=_error_record(error))
                     failed += 1
-                    if isinstance(error, (ExportCancelled, KeyboardInterrupt)):
+                    _, cancelled_types = _service_error_types()
+                    if isinstance(error, (*cancelled_types, KeyboardInterrupt)):
                         cancelled.set()
                         item["status"] = "cancelled"
                     stopped = args.fail_fast
@@ -387,6 +501,8 @@ def _connected(args, jobs) -> tuple[dict, int]:
         raise CliError("BUSY", "本机导出工具或另一个 CLI 任务正在运行，请稍后重试。", 5, action="retry_after_exporter_exits")
     service = None
     try:
+        from .connection import ConnectionManager
+
         progress = _progress(args.quiet)
         manager = ConnectionManager(LocalConfig())
         service = manager.connect(allow_restart=args.allow_restart, progress=progress)
@@ -440,6 +556,16 @@ def _command_schema() -> dict:
         "relative_outputs": "relative to the job file directory"}}
 
 
+def _fast_since_timestamp(args) -> int:
+    since = getattr(args, "since", None)
+    if since:
+        return _timestamp(since)
+    days = getattr(args, "days", None)
+    if days:
+        return max(0, int((datetime.now() - timedelta(days=days)).timestamp()))
+    return 0
+
+
 def _dispatch(args) -> tuple[dict, int]:
     if hasattr(args, "account") and args.account is not None and not args.account.strip():
         raise CliError("EMPTY_ACCOUNT", "预期账号 ID 不能为空。")
@@ -447,11 +573,111 @@ def _dispatch(args) -> tuple[dict, int]:
         return {"version": __version__, "platform": "windows-x64", "headless": True, "tasks": list(EXPORT_TASKS)}, 0
     if args.command == "schema":
         return _command_schema(), 0
+    if args.command == "status":
+        from .agent_bus import inspect_fast_status
+
+        return inspect_fast_status(account_id=args.account), 0
+    if args.command == "agent-setup":
+        from .agent_bus import setup_agent_channel
+
+        return setup_agent_channel(
+            target_dir=args.target_dir,
+            skill_dirs=args.skill_dirs,
+            register_windows_path=not args.no_registry,
+            auto_discover_skills=not args.no_auto_skills,
+        ), 0
+    if args.command in ("chats", "pull", "find", "digest", "extract", "get"):
+        from .agent_bus import FastQuerySession
+
+        with FastQuerySession.open(account_id=args.account) as session:
+            if args.command == "get":
+                since_ts = _fast_since_timestamp(args)
+                until_ts = _timestamp(args.until, end=True)
+                if since_ts and until_ts and since_ts > until_ts:
+                    raise CliError("INVALID_DATE_RANGE", "开始日期不能晚于结束日期。")
+                return session.fast_export(
+                    chat_id=args.chat,
+                    query=args.query,
+                    fmt=args.fmt,
+                    since_ts=since_ts,
+                    until_ts=until_ts,
+                    output_dir=args.output,
+                    include_videos=args.include_videos,
+                    include_files=args.include_files,
+                    max_file_mb=args.max_file_mb,
+                    allow_network_media=args.allow_network_media,
+                    pdf_images=args.pdf_images,
+                ), 0
+            if args.command == "chats":
+                return session.list_chats(
+                    query=args.query,
+                    chat_type=args.type,
+                    since_ts=_fast_since_timestamp(args),
+                    limit=args.limit,
+                    include_self=args.include_self,
+                    with_preview=args.with_preview,
+                ), 0
+            if args.command == "pull":
+                since_ts = _fast_since_timestamp(args)
+                until_ts = _timestamp(args.until, end=True)
+                if since_ts and until_ts and since_ts > until_ts:
+                    raise CliError("INVALID_DATE_RANGE", "开始日期不能晚于结束日期。")
+                return session.pull_messages(
+                    chat_id=args.chat,
+                    query=args.query,
+                    since_ts=since_ts,
+                    until_ts=until_ts,
+                    cursor=args.cursor,
+                    limit=args.limit,
+                    order=args.order,
+                    types=args.types,
+                    sender=args.sender,
+                    include_system=args.include_system,
+                ), 0
+            if args.command == "find":
+                since_ts = _fast_since_timestamp(args)
+                until_ts = _timestamp(args.until, end=True)
+                if since_ts and until_ts and since_ts > until_ts:
+                    raise CliError("INVALID_DATE_RANGE", "开始日期不能晚于结束日期。")
+                return session.find_messages(
+                    keyword=args.keyword,
+                    chat_id=args.chat,
+                    chat_type=args.type,
+                    since_ts=since_ts,
+                    until_ts=until_ts,
+                    types=args.msg_types,
+                    context=args.context,
+                    limit=args.limit,
+                    max_chats=args.max_chats,
+                ), 0
+            if args.command == "digest":
+                since_ts = _fast_since_timestamp(args)
+                until_ts = _timestamp(args.until, end=True)
+                if since_ts and until_ts and since_ts > until_ts:
+                    raise CliError("INVALID_DATE_RANGE", "开始日期不能晚于结束日期。")
+                return session.chat_digest(
+                    chat_id=args.chat,
+                    query=args.query,
+                    since_ts=since_ts,
+                    until_ts=until_ts,
+                ), 0
+            return session.extract_items(
+                chat_id=args.chat,
+                message_ids=args.message_ids,
+                output_dir=args.output,
+                allow_network_media=args.allow_network_media,
+                max_file_mb=args.max_file_mb,
+            ), 0
     if args.command in ("diagnose", "accounts"):
+        discovered = discover_accounts()
         accounts = [{"id": item.wxid, "data_directory": str(item.account_dir), "source": item.source}
-            for item in discover_accounts()]
+            for item in discovered]
         if args.command == "accounts":
             return {"accounts": accounts}, 0
+        from .diagnostics import assess_account_data_health
+
+        for item, record in zip(discovered, accounts):
+            record["data_health"] = assess_account_data_health(item).to_dict()
         return {"wechat_version": read_wechat_version(), "processes": [asdict(item) for item in list_wechat_processes()], "accounts": accounts}, 0
     if args.command == "self-test":
         from .selftest import run_packaged_self_test
@@ -480,13 +706,24 @@ def main(argv: list[str] | None = None) -> int:
             build_parser().print_help()
             return 0
         args = build_parser().parse_args(arguments)
+        if args.command == "mcp":
+            from .mcp_server import run_mcp_stdio_server
+
+            return run_mcp_stdio_server(account_id=args.account)
         payload, exit_code = _dispatch(args)
         payload = {"schema_version": SCHEMA_VERSION, "success": exit_code == 0, "command": args.command, **payload}
     except SystemExit as error:
         return int(error.code or 0)
     except (Exception, KeyboardInterrupt) as error:
-        exit_code = (error.exit_code if isinstance(error, CliError) else 3 if isinstance(error, (RestartRequired, UserFacingError))
-            else 130 if isinstance(error, (ExportCancelled, KeyboardInterrupt)) else 1)
+        from .agent_bus import FastQueryError, KeyNotReadyError
+
+        restart_types, cancelled_types = _service_error_types()
+        exit_code = (
+            error.exit_code if isinstance(error, (CliError, FastQueryError))
+            else 3 if isinstance(error, (*restart_types, UserFacingError, KeyNotReadyError))
+            else 130 if isinstance(error, (*cancelled_types, KeyboardInterrupt))
+            else 1
+        )
         payload = {"schema_version": SCHEMA_VERSION, "success": False, "command": args.command if args else None, "error": _error_record(error)}
     print(json.dumps(payload, ensure_ascii=False), flush=True)
     return exit_code

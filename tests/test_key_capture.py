@@ -113,3 +113,36 @@ def test_hook_errors_never_expose_stack_or_candidate(tmp_path, monkeypatch, capl
         key_capture.capture_keys_during_wechat_start(Path("Weixin.exe"), [], preparation=preparation)
     assert secret not in "".join(traceback.format_exception(error.value))
     assert secret not in caplog.text
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows handle inheritance")
+def test_suppress_stdio_inheritance_clears_and_restores_flag():
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+    invalid_handles = {0, -1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF}
+    if handle in invalid_handles:
+        with key_capture._suppress_stdio_inheritance():
+            pass
+        return
+
+    before = ctypes.c_uint32(0)
+    ok = bool(kernel32.GetHandleInformation(ctypes.c_void_p(handle), ctypes.byref(before)))
+    if not ok:
+        with key_capture._suppress_stdio_inheritance():
+            pass
+        return
+
+    # Temporarily ensure handle is inheritable, verify suppression inside block, restore after.
+    kernel32.SetHandleInformation(ctypes.c_void_p(handle), 0x1, 0x1)
+    try:
+        with key_capture._suppress_stdio_inheritance():
+            inside = ctypes.c_uint32(0)
+            assert kernel32.GetHandleInformation(ctypes.c_void_p(handle), ctypes.byref(inside))
+            assert (inside.value & 0x1) == 0
+        after = ctypes.c_uint32(0)
+        assert kernel32.GetHandleInformation(ctypes.c_void_p(handle), ctypes.byref(after))
+        assert (after.value & 0x1) == 0x1
+    finally:
+        kernel32.SetHandleInformation(ctypes.c_void_p(handle), 0x1, before.value & 0x1)

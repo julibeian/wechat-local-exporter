@@ -14,7 +14,6 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 from .content import decode_database_content
-from .exporters import safe_filename
 from .models import (
     CHAT_FILE_CATEGORIES,
     WECHAT_FILE_MESSAGE_TYPES,
@@ -46,6 +45,12 @@ _CATEGORY_LABELS = {
 }
 _HEX_MD5 = re.compile(r"(?i)^[0-9a-f]{32}$")
 _URL = re.compile(r"https?://[^\s<>\"']+", re.I)
+
+
+def safe_filename(value: str, fallback: str = "微信聊天") -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", value).strip(" .")
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return (cleaned[:100] or fallback).strip()
 
 
 def extract_attachment_reference(
@@ -155,15 +160,20 @@ class AttachmentResolver:
         self,
         account: AccountLocation,
         conversations: Iterable[Conversation] = (),
+        *,
+        lazy_index: bool = False,
     ):
         self.account = account
+        self._conversations = tuple(conversations)
+        self._lazy_index = lazy_index
         self.index_build_count = 0
         self.indexed_file_count = 0
         self._entries: list[_IndexedFile] = []
         self._by_name: dict[str, list[_IndexedFile]] = {}
         self._by_size: dict[int, list[_IndexedFile]] = {}
         self._hash_cache: dict[Path, str] = {}
-        self._build_index(tuple(conversations))
+        if not lazy_index:
+            self._build_index(self._conversations)
 
     def _build_index(self, conversations: tuple[Conversation, ...]) -> None:
         self.index_build_count += 1
@@ -250,6 +260,8 @@ class AttachmentResolver:
         direct = self._direct_candidate(message, reference, verify_md5=verify_md5)
         if direct is not None:
             return direct
+        if self._lazy_index and self.index_build_count == 0:
+            self._build_index(self._conversations)
         filename_key = urllib.parse.unquote(Path(reference.filename).name).casefold()
         stem_key = Path(filename_key).stem
         candidates: set[_IndexedFile] = set(self._by_name.get(filename_key, ()))

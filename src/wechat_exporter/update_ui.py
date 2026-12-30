@@ -13,7 +13,7 @@ from tkinter import font as tkfont, ttk
 
 from PIL import Image, ImageDraw, ImageTk
 
-from . import PROJECT_URL, __version__
+from . import FEEDBACK_ISSUE_URL, PROJECT_URL, __version__
 from .config import app_data_dir
 from .errors import user_message
 from .update import UpdateManager, version_tuple
@@ -102,6 +102,17 @@ class UpdateController:
         self.github_link.bind("<Button-1>", self.open_project)
         self.github_link.bind("<Return>", self.open_project)
         self.github_link.bind("<space>", self.open_project)
+        self.comment_link = ttk.Label(
+            title_row,
+            text="点此评论",
+            foreground="#315C91",
+            cursor="hand2",
+            takefocus=True,
+        )
+        self.comment_link.pack(side="left", padx=(8, 0))
+        self.comment_link.bind("<Button-1>", self.open_feedback)
+        self.comment_link.bind("<Return>", self.open_feedback)
+        self.comment_link.bind("<space>", self.open_feedback)
         size = max(20, tkfont.nametofont("TkDefaultFont", root=root).metrics("linespace"))
         picture = Image.new("RGBA", (size * 3, size * 3))
         pen = ImageDraw.Draw(picture)
@@ -177,6 +188,10 @@ class UpdateController:
     def open_project(self, _event=None):
         """Open the public project page without affecting update checks."""
         return webbrowser.open(PROJECT_URL, new=2)
+
+    def open_feedback(self, _event=None):
+        """Open the dedicated GitHub feedback issue without affecting update checks."""
+        return webbrowser.open(FEEDBACK_ISSUE_URL, new=2)
 
     def _show_update_hint(self, _event=None):
         self._hide_update_hint()

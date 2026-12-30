@@ -50,7 +50,6 @@ from .service import (
     estimate_moments_export_seconds,
     format_duration,
 )
-from .windows import read_wechat_version
 
 
 HISTORY_DIALOG_SIZE = (1380, 760)
@@ -905,7 +904,7 @@ class ExporterApp:
         self._estimate_cancelled = threading.Event()
         self._moments_estimate_generation = 0
         self._moments_estimate_after_id: str | None = None
-        self._moments_estimate_cache: dict[str, MomentsSizeProfile] = {}
+        self._moments_estimate_cache: dict[tuple[str, str], MomentsSizeProfile] = {}
         self._moments_estimate_cancelled = threading.Event()
         self._export_started_at: float | None = None
         self._latest_export_status = ""
@@ -954,7 +953,6 @@ class ExporterApp:
             "moments": self.moments_estimate_var,
         }
         self.status_var = tk.StringVar(value="准备就绪")
-        self.version_var = tk.StringVar(value="微信版本：检测中...")
 
         self._build_ui()
         self.search_var.trace_add("write", lambda *_: self._filter_conversations())
@@ -1021,23 +1019,48 @@ class ExporterApp:
         source.pack(fill="x")
         self.updates.place_banner(source)
         source.columnconfigure(1, weight=1)
-        ttk.Label(source, textvariable=self.version_var).grid(row=0, column=2, sticky="e", padx=(8, 0))
         ttk.Label(source, text="当前微信账号").grid(row=0, column=0, sticky="w")
-        ttk.Label(source, textvariable=self.account_var, foreground="#315C91").grid(
-            row=0, column=1, sticky="w", padx=(8, 0)
+        self._account_display_frame = ttk.Frame(source)
+        self._account_display_frame.grid(row=0, column=1, sticky="w", padx=(8, 0))
+        _sample_label = ttk.Label(self._account_display_frame, text="", padding=0)
+        self._account_label_side_pad = _sample_label.winfo_reqwidth() // 2
+        _sample_label.destroy()
+        self._account_prefix_label = ttk.Label(
+            self._account_display_frame,
+            text="",
+            foreground="#315C91",
+            padding=0,
         )
+        self._account_stars_label = ttk.Label(
+            self._account_display_frame,
+            text="",
+            foreground="#315C91",
+            padding=0,
+        )
+        self._account_suffix_label = ttk.Label(
+            self._account_display_frame,
+            text="",
+            foreground="#315C91",
+            padding=0,
+        )
+        self.account_var.trace_add("write", lambda *_args: self._sync_account_display())
+        self._sync_account_display()
+        connect_row = ttk.Frame(source)
+        connect_row.grid(row=1, column=0, columnspan=3, sticky="w", pady=(8, 0))
         self.connect_button = ttk.Button(
-            source,
-            text="连接微信并读取会话",
+            connect_row,
+            text="重新连接",
+            width=0,
+            padding=(7, 1),
             command=self._connect_clicked,
             state="disabled",
         )
-        self.connect_button.grid(row=1, column=0, sticky="w", pady=(8, 0))
+        self.connect_button.pack(side="left")
         ttk.Label(
-            source,
-            text="启动时自动尝试直接连接；只有需要重新启动微信时才会请你确认。",
+            connect_row,
+            text="启动时自动尝试直接连接；若加载失败，请点击这里",
             foreground="#6A7280",
-        ).grid(row=1, column=1, columnspan=2, sticky="w", padx=(8, 0), pady=(8, 0))
+        ).pack(side="left", padx=(8, 0))
 
         middle = ttk.Panedwindow(outer, orient="vertical")
         self.middle = middle
@@ -1138,8 +1161,8 @@ class ExporterApp:
         for value, label in (
             ("chat", "聊天记录"),
             ("jsonl_package", "AI 完整资料包"),
-            ("chat_files", "批量聊天文件"),
-            ("moments", "朋友圈归档"),
+            ("chat_files", "文件批量下载"),
+            ("moments", "朋友圈"),
         ):
             button = ttk.Radiobutton(
                 self.task_frame,
@@ -1197,7 +1220,7 @@ class ExporterApp:
             ("html", "HTML（图文阅读，推荐）"),
             ("json", "JSON（最快）"),
             ("txt", "TXT"),
-            ("pdf", "PDF（旧版）"),
+            ("pdf", "PDF"),
         ):
             ttk.Radiobutton(
                 format_row,
@@ -1829,9 +1852,37 @@ class ExporterApp:
         self.events.put(("export:progress", (generation, (message, fraction))))
 
     def _detect(self):
-        version = read_wechat_version()
-        executable = self.connection.executable()
-        return version, executable
+        return self.connection.executable()
+
+    def _sync_account_display(self) -> None:
+        if not self._account_display_frame.winfo_exists():
+            return
+        value = self.account_var.get()
+        if "******" in value:
+            prefix, suffix = value.split("******", 1)
+            self._account_prefix_label.configure(text=prefix)
+            self._account_stars_label.configure(text="******")
+            self._account_suffix_label.configure(text=suffix)
+            h = self._account_prefix_label.winfo_reqheight()
+            w1 = self._account_prefix_label.winfo_reqwidth()
+            w2 = self._account_stars_label.winfo_reqwidth()
+            w3 = self._account_suffix_label.winfo_reqwidth()
+            pad = self._account_label_side_pad
+            x2 = max(0, w1 - pad)
+            x3 = max(0, x2 + w2 - pad + 1)
+            star_y = max(1, h // 4)
+            self._account_display_frame.configure(width=x3 + w3, height=h)
+            self._account_prefix_label.place(x=0, y=0)
+            self._account_stars_label.place(x=x2, y=star_y)
+            self._account_suffix_label.place(x=x3, y=0)
+        else:
+            self._account_prefix_label.configure(text=value)
+            self._account_stars_label.place_forget()
+            self._account_suffix_label.place_forget()
+            h = self._account_prefix_label.winfo_reqheight()
+            w1 = self._account_prefix_label.winfo_reqwidth()
+            self._account_display_frame.configure(width=w1, height=h)
+            self._account_prefix_label.place(x=0, y=0)
 
     def _connect_clicked(self, *, automatic: bool = False) -> None:
         if self._worker_active or self._closing or self.updates.installing:
@@ -2192,7 +2243,9 @@ class ExporterApp:
             self.moments_estimate_var.set("预计大小：连接微信后自动计算")
             return
         conversation = conversations[0]
-        cached = self._moments_estimate_cache.get(conversation.username)
+        sns_signature = _moments_source_signature(self.service.account)
+        cache_key = (conversation.username, sns_signature)
+        cached = self._moments_estimate_cache.get(cache_key)
         if cached is not None:
             self._show_moments_estimate(cached)
             return
@@ -2200,20 +2253,22 @@ class ExporterApp:
         self.moments_estimate_var.set("预计大小：正在计算朋友圈和媒体大小…")
         self._moments_estimate_after_id = self.root.after(
             120,
-            lambda: self._start_moments_estimate(generation, conversation),
+            lambda: self._start_moments_estimate(generation, conversation, sns_signature),
         )
 
     def _start_moments_estimate(
         self,
         generation: int,
         conversation: Conversation,
+        sns_signature: str = "",
     ) -> None:
         self._moments_estimate_after_id = None
         if generation != self._moments_estimate_generation or self._closing:
             return
         if self._worker_active or self.updates.installing:
             self._moments_estimate_after_id = self.root.after(
-                200, lambda: self._start_moments_estimate(generation, conversation),
+                200,
+                lambda: self._start_moments_estimate(generation, conversation, sns_signature),
             )
             return
         archive = self.service.archive if self.service else None
@@ -2233,11 +2288,12 @@ class ExporterApp:
                 profile = build_moments_size_profile(
                     moments, account, check_cancelled=check_cancelled,
                 )
+                latest_signature = _moments_source_signature(account)
                 check_cancelled()
                 self.events.put(
                     (
                         "moments-estimate:ok",
-                        (generation, conversation.username, profile),
+                        (generation, (conversation.username, latest_signature or sns_signature), profile),
                     )
                 )
             except InterruptedError:
@@ -2666,9 +2722,14 @@ class ExporterApp:
                         if variable is not None:
                             variable.set("预计大小暂时无法计算；仍可正常导出")
                 elif kind == "moments-estimate:ok":
-                    generation, username, profile = payload
+                    generation, cache_key, profile = payload
                     if int(generation) == self._moments_estimate_generation:
-                        self._moments_estimate_cache[str(username)] = profile
+                        key = (
+                            (str(cache_key[0]), str(cache_key[1]))
+                            if isinstance(cache_key, tuple)
+                            else (str(cache_key), "")
+                        )
+                        self._moments_estimate_cache[key] = profile
                         while len(self._moments_estimate_cache) > 8:
                             self._moments_estimate_cache.pop(next(iter(self._moments_estimate_cache)))
                         self._show_moments_estimate(profile)
@@ -2679,9 +2740,8 @@ class ExporterApp:
                             "预计大小暂时无法计算；仍可正常导出"
                         )
                 elif kind == "detect:ok":
-                    version, executable = payload
+                    executable = payload[1] if isinstance(payload, tuple) else payload
                     self.wechat_executable = executable
-                    self.version_var.set(f"微信版本：{version or '未运行'}")
                     self.account_var.set("尚未确认当前登录账号")
                     self.status_var.set("已找到微信，正在自动确认当前账号…")
                     self.connect_button.configure(state="normal")
@@ -2703,16 +2763,17 @@ class ExporterApp:
                 elif kind == "connect:ok":
                     self.progress.stop()
                     self.progress.configure(mode="determinate")
-                    self.connect_button.configure(text="重新连接微信", state="normal")
+                    self.connect_button.configure(text="重新连接", state="normal")
                     self.conversations = list(payload)
                     self.account = self.service.account
+                    masked_wxid = _mask_account_wxid(self.account.wxid)
                     if getattr(self.service, "using_saved_account_cache", False):
                         self.account_var.set(
-                            f"{self.account.wxid}  ·  ✓ 已从同账号本机缓存快速打开"
+                            f"{masked_wxid}  ·  ✓ 已从同账号本机缓存快速打开"
                         )
                     else:
                         self.account_var.set(
-                            f"{self.account.wxid}  ·  ✓ 已确认与当前微信进程一致"
+                            f"{masked_wxid}  ·  ✓ 已确认与当前微信进程一致"
                         )
                     self._estimate_cache.clear()
                     self._moments_estimate_cache.clear()
@@ -2781,7 +2842,6 @@ class ExporterApp:
                         self._sync_export_flow()
                     self.status_var.set("操作失败")
                     if kind == "detect:error":
-                        self.version_var.set("微信版本：尚未检测到")
                         self.status_var.set("请打开并登录微信，然后点击连接")
                     elif not self._closing and not self._external_update_pending:
                         if kind == "export:error" and self._tray_hidden:
@@ -3069,8 +3129,25 @@ def _group_conversations(
     return result
 
 
+def _mask_account_wxid(wxid: str) -> str:
+    value = wxid.strip()
+    return f"{value[:4]}******" if value else ""
+
+
 def _conversation_preview(summary: str) -> str:
     return summary.replace("\r", " ").replace("\n", " ")
+
+
+def _moments_source_signature(account: AccountLocation) -> str:
+    try:
+        from .crypto import database_source_signature
+
+        sns_path = account.db_dir / "sns" / "sns.db"
+        if not sns_path.is_file():
+            return ""
+        return json.dumps(database_source_signature(sns_path), sort_keys=True)
+    except OSError:
+        return ""
 
 
 def _compact_estimate(text: str) -> str:

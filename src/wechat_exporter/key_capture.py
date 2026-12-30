@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import bisect
+import contextlib
+import ctypes
 import os
 import queue
 import re
@@ -16,7 +18,7 @@ from .crypto import (
     DatabaseTarget,
     keys_from_master_password,
 )
-from .windows import bring_wechat_to_front
+from .windows import bring_wechat_to_front, windows_file_version
 from .config import LocalConfig
 
 
@@ -32,6 +34,49 @@ class _PeSection:
     virtual_size: int
     raw_offset: int
     raw_size: int
+
+
+_HANDLE_FLAG_INHERIT = 0x1
+_STD_HANDLES = (-10, -11, -12)  # STDIN, STDOUT, STDERR
+
+
+@contextlib.contextmanager
+def _suppress_stdio_inheritance():
+    """Temporarily clear HANDLE_FLAG_INHERIT on std handles so spawned Weixin.exe
+    does not keep caller stdout/stderr pipes open after this CLI process exits."""
+    if os.name != "nt":
+        yield
+        return
+    saved: list[tuple[int, int]] = []
+    try:
+        kernel32 = ctypes.windll.kernel32
+        invalid_handles = {0, -1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF}
+        for std_id in _STD_HANDLES:
+            handle = kernel32.GetStdHandle(std_id)
+            if handle in invalid_handles:
+                continue
+            flags = ctypes.c_uint32(0)
+            if not kernel32.GetHandleInformation(ctypes.c_void_p(handle), ctypes.byref(flags)):
+                continue
+            if flags.value & _HANDLE_FLAG_INHERIT:
+                if kernel32.SetHandleInformation(ctypes.c_void_p(handle), _HANDLE_FLAG_INHERIT, 0):
+                    saved.append((handle, flags.value))
+    except (OSError, AttributeError):
+        pass
+    try:
+        yield
+    finally:
+        if saved:
+            try:
+                kernel32 = ctypes.windll.kernel32
+                for handle, orig_flags in saved:
+                    kernel32.SetHandleInformation(
+                        ctypes.c_void_p(handle),
+                        _HANDLE_FLAG_INHERIT,
+                        orig_flags & _HANDLE_FLAG_INHERIT,
+                    )
+            except (OSError, AttributeError):
+                pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,36 +189,7 @@ def locate_weixin_dll(executable: Path) -> Path:
 
 
 def _windows_file_version(path: Path) -> str:
-    if os.name != "nt":
-        return ""
-    import ctypes
-    from ctypes import wintypes
-
-    version = ctypes.WinDLL("version", use_last_error=True)
-    version.GetFileVersionInfoSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
-    version.GetFileVersionInfoSizeW.restype = wintypes.DWORD
-    version.GetFileVersionInfoW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
-    version.GetFileVersionInfoW.restype = wintypes.BOOL
-    version.VerQueryValueW.argtypes = [
-        ctypes.c_void_p,
-        wintypes.LPCWSTR,
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(wintypes.UINT),
-    ]
-    version.VerQueryValueW.restype = wintypes.BOOL
-    size = version.GetFileVersionInfoSizeW(str(path), None)
-    if not size:
-        return ""
-    buffer = ctypes.create_string_buffer(size)
-    if not version.GetFileVersionInfoW(str(path), 0, size, buffer):
-        return ""
-    value = ctypes.c_void_p()
-    length = wintypes.UINT()
-    if not version.VerQueryValueW(buffer, "\\", ctypes.byref(value), ctypes.byref(length)):
-        return ""
-    fixed = ctypes.cast(value, ctypes.POINTER(wintypes.DWORD * 13)).contents
-    ms, ls = fixed[2], fixed[3]
-    return f"{ms >> 16}.{ms & 0xFFFF}.{ls >> 16}.{ls & 0xFFFF}"
+    return windows_file_version(path)
 
 
 def prepare_key_capture(
@@ -368,7 +384,8 @@ def capture_keys_during_wechat_start(
     validator = threading.Thread(target=validate_candidates, daemon=True)
     validator.start()
     try:
-        pid = device.spawn([str(executable), "--scene=desktop"])
+        with _suppress_stdio_inheritance():
+            pid = device.spawn([str(executable), "--scene=desktop"])
         if progress:
             progress("微信进程已创建，正在加载读取组件...")
         session = device.attach(pid)

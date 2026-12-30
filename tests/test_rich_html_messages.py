@@ -55,3 +55,31 @@ def test_transfer_reminder_keeps_visible_text_without_cdata_or_private_link(tmp_
     assert record['payment'] == {'kind': 'reminder', 'status_text': text}
     assert 'amount' not in record['payment']
     assert 'private-transaction-id' not in chunk and ']]>' not in chunk
+
+
+def test_group_collection_exports_clean_type_label_and_text_without_protocol_dump(tmp_path):
+    raw = (
+        '<msg><appmsg><type><![CDATA[2001]]></type><title><![CDATA[]]></title>'
+        '<wcpayinfo>'
+        '<receivertitle><![CDATA[【团费收缴】每人1.2元]]></receivertitle>'
+        '<scenetext><![CDATA[群收款]]></scenetext>'
+        '<receiverdes><![CDATA[请升级后查看]]></receiverdes>'
+        '<newaa><billno>private-bill-123</billno>'
+        '<payerlist>wxid_member_1,120,1</payerlist></newaa>'
+        '</wcpayinfo></appmsg></msg>'
+    )
+    text = parse_message_text(8594229559345, raw)
+    result = export_chat_html_archive(
+        root=tmp_path / 'group_collection',
+        conversation=Conversation('123@chatroom', '计科241班级群', is_group=True),
+        messages=[Message(1, 1788307200, 8594229559345, 'wxid_leader', '班长', False, text, raw_content=raw)],
+    )
+    chunk = next((result.root / 'data').glob('messages-*.js')).read_text(encoding='utf-8')
+    record = json.loads(chunk[chunk.index(',') + 1:chunk.rindex(')')])[0]
+    manifest = json.loads((result.root / 'data' / 'manifest.json').read_text(encoding='utf-8'))
+    assert record['type'] == 'group_collection'
+    assert record['text'] == '[群收款] 【团费收缴】每人1.2元'
+    assert {'type': 'group_collection', 'label': '群收款', 'count': 1} in manifest['message_types']
+    for leaked in ('private-bill-123', 'wxid_member_1', '请升级后查看'):
+        assert leaked not in chunk
+

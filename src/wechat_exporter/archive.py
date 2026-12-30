@@ -13,7 +13,7 @@ from .crypto import DecryptedWorkspace
 from .attachments import extract_attachment_reference
 from .media import extract_media_reference
 from .models import AccountLocation, Conversation, ExportWorkload, Message, Moment
-from .moments import load_contact_moments
+from .moments import has_unsynced_moments_gap, load_contact_moments
 from .profiles import (
     AvatarResolver,
     ContactProfile,
@@ -170,9 +170,38 @@ class WeChatArchive:
             is_self=True,
         )
 
+    def _moment_extra_usernames(self, conversation: Conversation) -> tuple[str, ...]:
+        extra: list[str] = []
+        profile = self.profile_for(conversation.username)
+        encrypt_username = getattr(profile, "encrypt_username", "")
+        if encrypt_username and encrypt_username != conversation.username:
+            extra.append(encrypt_username)
+        if conversation.is_self and self.account.wxid != conversation.username:
+            extra.append(self.account.wxid)
+        return tuple(extra)
+
+    def _refresh_sns_if_changed(self) -> None:
+        refresh_fn = getattr(self.workspace, "refresh_if_changed", None)
+        if callable(refresh_fn):
+            refresh_fn(("sns\\sns.db",))
+
     def contact_moments(self, conversation: Conversation) -> list[Moment]:
         """Return all locally synced visible posts for one contact or self."""
-        return load_contact_moments(self.workspace, conversation)
+        self._refresh_sns_if_changed()
+        return load_contact_moments(
+            self.workspace,
+            conversation,
+            extra_usernames=self._moment_extra_usernames(conversation),
+        )
+
+    def has_moments_sync_gap(self, conversation: Conversation) -> bool:
+        """Return True if WeChat recorded unsynced older Moments for this contact."""
+        self._refresh_sns_if_changed()
+        return has_unsynced_moments_gap(
+            self.workspace,
+            conversation,
+            extra_usernames=self._moment_extra_usernames(conversation),
+        )
 
     def calibration_samples(
         self, conversation: Conversation, limit_per_sender: int = 2

@@ -8,9 +8,8 @@ __pycache__/
 build/
 dist/
 *.spec
-!packaging/WeChat-TXT-PDF-Exporter.spec
+!packaging/WeChat-Local-Exporter-CLI-Dir.spec
 !packaging/WeChat-Local-Exporter.spec
-!packaging/WeChat-Local-Exporter-CLI.spec
 /tmp/
 /output/
 

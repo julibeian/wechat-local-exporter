@@ -166,3 +166,47 @@ def test_payment_and_call_keep_only_visible_status_text() -> None:
     call_details = extract_message_details(50, call)
     assert call_details["visible_text"] == "[通话] 通话已结束"
     assert call_details["duration_seconds"] == 42
+
+
+def test_group_collection_and_red_packet_skip_empty_title_and_protocol_dump() -> None:
+    aa_xml = (
+        "<msg><appmsg><des><![CDATA[]]></des>"
+        "<url><![CDATA[https://support.weixin.qq.com/security/readtemplate?t=w_security_center_website/upgrade]]></url>"
+        "<type><![CDATA[2001]]></type><title><![CDATA[]]></title>"
+        "<wcpayinfo>"
+        "<receivertitle><![CDATA[【2026年下半年团费收缴】各位同学好，本次每团员共计收取费用为1.2元。]]></receivertitle>"
+        "<sendertitle><![CDATA[【2026年下半年团费收缴】各位同学好，本次每团员共计收取费用为1.2元。]]></sendertitle>"
+        "<scenetext><![CDATA[群收款]]></scenetext>"
+        "<senderdes><![CDATA[请升级后查看]]></senderdes>"
+        "<receiverdes><![CDATA[请升级后查看]]></receiverdes>"
+        "<newaa><billno>secret-bill-no</billno>"
+        "<payerlist>wxid_a,120,1|wxid_b,120,1</payerlist></newaa>"
+        "</wcpayinfo></appmsg></msg>"
+    )
+    rendered = parse_message_text(8594229559345, aa_xml)
+    assert rendered == "[群收款] 【2026年下半年团费收缴】各位同学好，本次每团员共计收取费用为1.2元。"
+    for leaked in ("support.weixin.qq.com", "secret-bill-no", "wxid_a", "请升级后查看"):
+        assert leaked not in rendered
+    assert app_message_semantic_type(8594229559345, aa_xml) == "group_collection"
+    details = extract_message_details(8594229559345, aa_xml)
+    assert details == {
+        "kind": "group_collection",
+        "visible_text": rendered,
+        "scene_text": "群收款",
+        "title": "【2026年下半年团费收缴】各位同学好，本次每团员共计收取费用为1.2元。",
+    }
+
+    red_packet_xml = (
+        "<msg><appmsg><type><![CDATA[2001]]></type><title><![CDATA[]]></title>"
+        "<wcpayinfo><sendertitle><![CDATA[恭喜发财]]></sendertitle>"
+        "<receiverdes><![CDATA[请升级后查看]]></receiverdes></wcpayinfo></appmsg></msg>"
+    )
+    assert parse_message_text(8594229559345, red_packet_xml) == "[红包] 恭喜发财"
+    assert app_message_semantic_type(8594229559345, red_packet_xml) != "group_collection"
+    rp_details = extract_message_details(8594229559345, red_packet_xml)
+    assert rp_details == {"visible_text": "[红包] 恭喜发财", "status_text": "恭喜发财"}
+    assert parse_message_text(
+        8594229559345,
+        "<msg><appmsg><wcpayinfo><receiverdes>请升级后查看</receiverdes></wcpayinfo></appmsg></msg>",
+    ) == "[红包]"
+

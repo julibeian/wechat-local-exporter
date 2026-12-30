@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
-from .exporters import safe_filename
+from .txt_exporter import safe_filename
 from .jsonl_exporter import SCHEMA_VERSION, message_to_json_record
 from .media import MediaResolver
 from .models import AccountLocation, Conversation, JsonlPackageRequest, Message

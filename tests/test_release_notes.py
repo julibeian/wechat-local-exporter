@@ -75,7 +75,8 @@ def test_release_workflow_keeps_only_user_downloads_and_preserves_edited_notes()
     )
     assert "gh release upload $tag @releaseFiles --clobber" in workflow
     assert "gh release create $tag @releaseFiles" in workflow
-    assert "$releaseFiles = @($installer, $cliZip)" in workflow
+    assert "$releaseFiles = @($installer)" in workflow
+    assert "WeChat-Local-Exporter-CLI-Dir.spec" in workflow
     assert "--existing-body" in workflow
     assert "build_update_assets.py" not in workflow
     assert "Published update asset does not match the verified local file" in workflow

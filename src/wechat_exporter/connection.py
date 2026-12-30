@@ -122,6 +122,12 @@ class ConnectionManager:
             self._verify_current(running)
             self.config.set(last_account_wxid=running.account.wxid,
                             last_db_path=str(running.account.db_dir.resolve()))
+            try:
+                from .agent_bus import sync_channel_manifest
+
+                sync_channel_manifest(self.config)
+            except Exception:
+                pass
             return service
         except BaseException:
             if service is not None:

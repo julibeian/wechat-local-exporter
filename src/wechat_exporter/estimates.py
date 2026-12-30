@@ -110,6 +110,8 @@ class ChatSizeProfile:
         categories: frozenset[str] = frozenset(), file_limit: int = 0,
         include_system: bool = True, include_file_metadata: bool = True,
     ) -> SizeEstimate:
+        if task == "chat" and chat_format.strip().lower() in {"package", "jsonl_package"}:
+            task = "jsonl_package"
         count, conversations = self.workload.message_count, self.conversation_count
         if task == "chat_files":
             # Index, manifest and instructions are deflated in the ZIP too.

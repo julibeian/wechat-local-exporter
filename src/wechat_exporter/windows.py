@@ -133,32 +133,168 @@ def ensure_windows() -> None:
         raise OSError("直接读取微信仅支持 Windows")
 
 
+def windows_file_version(path: Path) -> str:
+    """Read the PE FileVersion string directly via Win32 version.dll."""
+    if os.name != "nt":
+        return ""
+    try:
+        version = ctypes.WinDLL("version", use_last_error=True)
+        version.GetFileVersionInfoSizeW.argtypes = [wt.LPCWSTR, ctypes.POINTER(wt.DWORD)]
+        version.GetFileVersionInfoSizeW.restype = wt.DWORD
+        version.GetFileVersionInfoW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, ctypes.c_void_p]
+        version.GetFileVersionInfoW.restype = wt.BOOL
+        version.VerQueryValueW.argtypes = [
+            ctypes.c_void_p,
+            wt.LPCWSTR,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(wt.UINT),
+        ]
+        version.VerQueryValueW.restype = wt.BOOL
+        size = version.GetFileVersionInfoSizeW(str(path), None)
+        if not size:
+            return ""
+        buffer = ctypes.create_string_buffer(size)
+        if not version.GetFileVersionInfoW(str(path), 0, size, buffer):
+            return ""
+        value = ctypes.c_void_p()
+        length = wt.UINT()
+        if not version.VerQueryValueW(buffer, "\\", ctypes.byref(value), ctypes.byref(length)):
+            return ""
+        fixed = ctypes.cast(value, ctypes.POINTER(wt.DWORD * 13)).contents
+        ms, ls = fixed[2], fixed[3]
+        return f"{ms >> 16}.{ms & 0xFFFF}.{ls >> 16}.{ls & 0xFFFF}"
+    except OSError:
+        return ""
+
+
+def _process_image_path(pid: int) -> Path | None:
+    """Query the full executable path for a running process without spawning shells."""
+    if os.name != "nt" or pid <= 0:
+        return None
+    assert _kernel32 is not None
+    _kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    _kernel32.OpenProcess.restype = wt.HANDLE
+    _kernel32.QueryFullProcessImageNameW.argtypes = [
+        wt.HANDLE,
+        wt.DWORD,
+        wt.LPWSTR,
+        ctypes.POINTER(wt.DWORD),
+    ]
+    _kernel32.QueryFullProcessImageNameW.restype = wt.BOOL
+    _kernel32.CloseHandle.argtypes = [wt.HANDLE]
+    handle = _kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        size = wt.DWORD(1024)
+        for _ in range(3):
+            buffer = ctypes.create_unicode_buffer(size.value)
+            if _kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+                candidate = Path(buffer.value)
+                return candidate if candidate.is_file() else None
+            if ctypes.get_last_error() != 122:  # ERROR_INSUFFICIENT_BUFFER
+                return None
+            size = wt.DWORD(size.value * 2)
+        return None
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
+def _process_working_set_kb(pid: int) -> int:
+    if os.name != "nt" or pid <= 0:
+        return 0
+    assert _kernel32 is not None
+
+    class ProcessMemoryCounters(ctypes.Structure):
+        _fields_ = [
+            ("cb", wt.DWORD),
+            ("PageFaultCount", wt.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
+
+    _kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    _kernel32.OpenProcess.restype = wt.HANDLE
+    _kernel32.CloseHandle.argtypes = [wt.HANDLE]
+    handle = _kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return 0
+    try:
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        psapi.GetProcessMemoryInfo.argtypes = [
+            wt.HANDLE,
+            ctypes.POINTER(ProcessMemoryCounters),
+            wt.DWORD,
+        ]
+        psapi.GetProcessMemoryInfo.restype = wt.BOOL
+        counters = ProcessMemoryCounters()
+        counters.cb = ctypes.sizeof(counters)
+        if not psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+            return 0
+        return int(counters.WorkingSetSize // 1024)
+    except OSError:
+        return 0
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
 def list_wechat_processes() -> list[ProcessInfo]:
-    """Return Weixin.exe processes, largest working set first."""
+    """Return Weixin.exe processes via Win32 Toolhelp snapshot, largest working set first."""
     ensure_windows()
-    completed = subprocess.run(
-        ["tasklist", "/FI", "IMAGENAME eq Weixin.exe", "/FO", "CSV", "/NH"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
+    assert _kernel32 is not None
+
+    class ProcessEntry32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wt.DWORD),
+            ("cntUsage", wt.DWORD),
+            ("th32ProcessID", wt.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wt.DWORD),
+            ("cntThreads", wt.DWORD),
+            ("th32ParentProcessID", wt.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wt.DWORD),
+            ("szExeFile", wt.WCHAR * 260),
+        ]
+
+    _kernel32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+    _kernel32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+    _kernel32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(ProcessEntry32W)]
+    _kernel32.Process32FirstW.restype = wt.BOOL
+    _kernel32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(ProcessEntry32W)]
+    _kernel32.Process32NextW.restype = wt.BOOL
+    _kernel32.CloseHandle.argtypes = [wt.HANDLE]
+
+    snapshot = _kernel32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+    invalid_handle = ctypes.c_void_p(-1).value
+    if not snapshot or snapshot == invalid_handle:
+        return []
     processes: list[ProcessInfo] = []
-    for raw_line in completed.stdout.splitlines():
-        line = raw_line.strip()
-        if not line or line.upper().startswith("INFO:"):
-            continue
-        fields = [part.strip('"') for part in re.findall(r'"([^"]*)"', line)]
-        if len(fields) < 5:
-            continue
-        try:
-            pid = int(fields[1])
-            memory_kb = int(re.sub(r"\D", "", fields[4]) or "0")
-        except ValueError:
-            continue
-        processes.append(ProcessInfo(pid=pid, image_name=fields[0], memory_kb=memory_kb))
+    try:
+        entry = ProcessEntry32W()
+        entry.dwSize = ctypes.sizeof(entry)
+        ok = _kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+        while ok:
+            image_name = entry.szExeFile
+            if image_name.lower() == "weixin.exe":
+                pid = int(entry.th32ProcessID)
+                processes.append(
+                    ProcessInfo(
+                        pid=pid,
+                        image_name=image_name,
+                        memory_kb=_process_working_set_kb(pid),
+                    )
+                )
+            entry.dwSize = ctypes.sizeof(entry)
+            ok = _kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+    finally:
+        _kernel32.CloseHandle(snapshot)
     return sorted(processes, key=lambda item: item.memory_kb, reverse=True)
 
 
@@ -507,6 +643,54 @@ def account_from_path(path: Path, source: str = "用户选择") -> AccountLocati
     return account
 
 
+def _configured_xwechat_roots(home: Path) -> list[tuple[Path, str]]:
+    """Read custom xwechat storage roots under home without scanning real drive roots."""
+    config_dir = home / "AppData" / "Roaming" / "Tencent" / "xwechat" / "config"
+    if not config_dir.is_dir():
+        return []
+    path_pattern = re.compile(r"[A-Za-z]:[\\/][^\x00\r\n\"<>|?*]{1,512}")
+    candidates: list[tuple[Path, str]] = []
+    seen: set[str] = set()
+    try:
+        entries = list(config_dir.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        try:
+            if not entry.is_file() or entry.stat().st_size > 256 * 1024:
+                continue
+            raw = entry.read_bytes()
+        except OSError:
+            continue
+        texts = [raw.decode("utf-8", errors="ignore")]
+        even = raw[: len(raw) - (len(raw) % 2)]
+        if even:
+            texts.append(even.decode("utf-16le", errors="ignore"))
+        for text in texts:
+            for match in path_pattern.finditer(text):
+                value = match.group(0).strip(" \t'`,;")
+                if not value:
+                    continue
+                try:
+                    candidate = Path(value)
+                    if not candidate.is_dir():
+                        continue
+                except (OSError, ValueError):
+                    continue
+                for target in (candidate, candidate / "xwechat_files"):
+                    key = str(target).lower()
+                    if key in seen:
+                        continue
+                    try:
+                        if not target.is_dir():
+                            continue
+                    except OSError:
+                        continue
+                    seen.add(key)
+                    candidates.append((target, "微信配置"))
+    return candidates
+
+
 def discover_accounts(
     *,
     include_process_memory: bool = True,
@@ -519,6 +703,7 @@ def discover_accounts(
         (home / "xwechat_files", "常用目录"),
         (home / "Desktop" / "xwechat_files", "常用目录"),
     ]
+    roots.extend(_configured_xwechat_roots(home))
     try:
         executable = find_weixin_executable()
     except (FileNotFoundError, OSError):
@@ -575,46 +760,58 @@ def select_current_account(
 
 
 def read_wechat_version() -> str:
-    """Best-effort version lookup from the main process executable."""
+    """Best-effort version lookup via Win32 version API without spawning PowerShell."""
     ensure_windows()
-    script = (
-        "$p=Get-Process Weixin -ErrorAction SilentlyContinue | "
-        "Where-Object {$_.Path} | Select-Object -First 1 -ExpandProperty Path; "
-        "if($p){(Get-Item -LiteralPath $p).VersionInfo.FileVersion}"
-    )
-    completed = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", script],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    return completed.stdout.strip()
+    try:
+        executable = find_weixin_executable()
+    except (FileNotFoundError, OSError):
+        return ""
+    return windows_file_version(executable)
 
 
 def find_weixin_executable() -> Path:
-    """Locate Weixin.exe from a running process or the current-user registry."""
+    """Locate Weixin.exe from running processes, HKCU/HKLM registry, or standard dirs."""
     ensure_windows()
-    script = (
-        "$p=Get-Process Weixin -ErrorAction SilentlyContinue | "
-        "Where-Object {$_.Path} | Select-Object -First 1 -ExpandProperty Path; "
-        "if($p){$p; exit}; "
-        "$r=(Get-ItemProperty -Path 'HKCU:\\Software\\Tencent\\Weixin' "
-        "-Name InstallPath -ErrorAction SilentlyContinue).InstallPath; "
-        "if($r){Join-Path $r 'Weixin.exe'}"
+    for process in list_wechat_processes():
+        image_path = _process_image_path(process.pid)
+        if image_path is not None:
+            return image_path
+
+    import winreg
+
+    registry_locations = (
+        (winreg.HKEY_CURRENT_USER, r"Software\Tencent\Weixin", 0),
+        (winreg.HKEY_LOCAL_MACHINE, r"Software\Tencent\Weixin", getattr(winreg, "KEY_WOW64_64KEY", 0)),
+        (winreg.HKEY_LOCAL_MACHINE, r"Software\Tencent\Weixin", getattr(winreg, "KEY_WOW64_32KEY", 0)),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Tencent\Weixin", 0),
     )
-    completed = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", script],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    path = Path(completed.stdout.strip())
-    if not path.is_file():
-        raise FileNotFoundError("没有找到 Weixin.exe，请重新安装或启动一次微信。")
-    return path
+    value_names = ("InstallPath", "InstallDir", "ExePath")
+    for hive, subkey, view_flag in registry_locations:
+        try:
+            with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ | view_flag) as key:
+                for value_name in value_names:
+                    try:
+                        raw_value, _ = winreg.QueryValueEx(key, value_name)
+                    except OSError:
+                        continue
+                    if not isinstance(raw_value, str) or not raw_value.strip():
+                        continue
+                    candidate = Path(raw_value.strip().strip('"'))
+                    if candidate.is_file() and candidate.name.lower() == "weixin.exe":
+                        return candidate
+                    if candidate.is_dir():
+                        exe = candidate / "Weixin.exe"
+                        if exe.is_file():
+                            return exe
+        except OSError:
+            continue
+
+    for env_name in ("ProgramFiles", "ProgramFiles(x86)"):
+        base = os.environ.get(env_name, "").strip()
+        if not base:
+            continue
+        candidate = Path(base) / "Tencent" / "Weixin" / "Weixin.exe"
+        if candidate.is_file():
+            return candidate
+
+    raise FileNotFoundError("没有找到 Weixin.exe，请重新安装或启动一次微信。")

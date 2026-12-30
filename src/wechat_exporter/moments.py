@@ -4,6 +4,8 @@ import datetime
 import html
 import re
 import sqlite3
+from collections.abc import Iterable
+from dataclasses import replace
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -24,9 +26,111 @@ _PIN_TAGS = (
 )
 
 
+def _candidate_usernames(
+    conversation: Conversation,
+    extra_usernames: Iterable[str] = (),
+) -> tuple[str, ...]:
+    seen: list[str] = []
+    for raw in (conversation.username, *extra_usernames):
+        value = str(raw or "").strip()
+        if value and value not in seen:
+            seen.append(value)
+    return tuple(seen)
+
+
+def _unsigned_post_id(raw_tid: object) -> str:
+    try:
+        value = int(raw_tid)
+    except (TypeError, ValueError, OverflowError):
+        return str(raw_tid or "")
+    if value < 0:
+        return str(value & ((1 << 64) - 1))
+    return str(value)
+
+
+def _load_pinned_identifiers(
+    connection: sqlite3.Connection,
+    candidates: tuple[str, ...],
+) -> tuple[set[int], set[str]]:
+    """WeChat 4 records pinned Moments under `{username}_user_top` in BreakFlagV2."""
+    table = _find_table(connection, "SnsUserTimeLineBreakFlagV2")
+    if table is None or not candidates:
+        return set(), set()
+    columns = _column_map(connection, table)
+    user_column = _pick_column(columns, "user_name", "username", "user")
+    tid_column = _pick_column(columns, "tid", "id", "sns_id")
+    if user_column is None or tid_column is None:
+        return set(), set()
+    top_users = tuple(f"{username}_user_top" for username in candidates)
+    placeholders = ", ".join("?" for _ in top_users)
+    try:
+        rows = connection.execute(
+            f"SELECT {_quote_identifier(tid_column)} FROM {_quote_identifier(table)} "
+            f"WHERE {_quote_identifier(user_column)} IN ({placeholders})",
+            top_users,
+        ).fetchall()
+    except sqlite3.DatabaseError:
+        return set(), set()
+    pinned_tids: set[int] = set()
+    pinned_post_ids: set[str] = set()
+    for row in rows:
+        raw_tid = row[0]
+        if raw_tid is None:
+            continue
+        try:
+            pinned_tids.add(int(raw_tid))
+        except (TypeError, ValueError, OverflowError):
+            pass
+        unsigned = _unsigned_post_id(raw_tid)
+        if unsigned:
+            pinned_post_ids.add(unsigned)
+    return pinned_tids, pinned_post_ids
+
+
+def has_unsynced_moments_gap(
+    workspace: DecryptedWorkspace,
+    conversation: Conversation,
+    *,
+    extra_usernames: Iterable[str] = (),
+) -> bool:
+    """Return True if WeChat recorded a sync break flag for this contact's Moments."""
+    if conversation.is_group:
+        return False
+    path = workspace.decrypted_path("sns\\sns.db")
+    if not path.is_file():
+        return False
+    candidates = _candidate_usernames(conversation, extra_usernames)
+    if not candidates:
+        return False
+    connection = _connect_readonly(path)
+    try:
+        table = _find_table(connection, "SnsUserTimeLineBreakFlagV2")
+        if table is None:
+            return False
+        columns = _column_map(connection, table)
+        user_column = _pick_column(columns, "user_name", "username", "user")
+        flag_column = _pick_column(columns, "break_flag", "breakflag")
+        if user_column is None or flag_column is None:
+            return False
+        placeholders = ", ".join("?" for _ in candidates)
+        row = connection.execute(
+            f"SELECT 1 FROM {_quote_identifier(table)} "
+            f"WHERE {_quote_identifier(user_column)} IN ({placeholders}) "
+            f"AND {_quote_identifier(flag_column)} = 1 LIMIT 1",
+            candidates,
+        ).fetchone()
+        return row is not None
+    except sqlite3.DatabaseError:
+        return False
+    finally:
+        connection.close()
+
+
 def load_contact_moments(
     workspace: DecryptedWorkspace,
     conversation: Conversation,
+    *,
+    extra_usernames: Iterable[str] = (),
 ) -> list[Moment]:
     """Load every locally synced Moments row for one personal contact."""
     if conversation.is_group:
@@ -38,6 +142,7 @@ def load_contact_moments(
             "当前连接没有可用的朋友圈数据库。请在微信中打开朋友圈后重新连接。"
         )
 
+    candidates = _candidate_usernames(conversation, extra_usernames)
     connection = _connect_readonly(path)
     try:
         table = _find_table(connection, "SnsTimeLine")
@@ -61,10 +166,12 @@ def load_contact_moments(
         )
         quoted_table = _quote_identifier(table)
         quoted_user = _quote_identifier(user_column)
+        placeholders = ", ".join("?" for _ in candidates)
         rows = connection.execute(
-            f"SELECT * FROM {quoted_table} WHERE {quoted_user} = ?",
-            (conversation.username,),
+            f"SELECT * FROM {quoted_table} WHERE {quoted_user} IN ({placeholders})",
+            candidates,
         ).fetchall()
+        pinned_tids, pinned_post_ids = _load_pinned_identifiers(connection, candidates)
     finally:
         connection.close()
 
@@ -73,9 +180,18 @@ def load_contact_moments(
     for row in rows:
         raw_content = row[content_column]
         xml = decode_database_content(raw_content)
-        fallback_id = str(row[tid_column] or "") if tid_column else ""
+        raw_tid = row[tid_column] if tid_column else None
+        fallback_id = _unsigned_post_id(raw_tid) if raw_tid is not None else ""
         fallback_timestamp = _as_timestamp(row[time_column]) if time_column else 0
         pinned_hint = _as_bool(row[pin_column]) if pin_column else False
+        if raw_tid is not None:
+            try:
+                if int(raw_tid) in pinned_tids:
+                    pinned_hint = True
+            except (TypeError, ValueError, OverflowError):
+                pass
+        if fallback_id and fallback_id in pinned_post_ids:
+            pinned_hint = True
         moment = parse_moment_xml(
             xml,
             fallback_user=conversation.username,
@@ -83,6 +199,8 @@ def load_contact_moments(
             fallback_timestamp=fallback_timestamp,
             pinned_hint=pinned_hint,
         )
+        if not moment.is_pinned and moment.post_id in pinned_post_ids:
+            moment = replace(moment, is_pinned=True)
         identity = moment.post_id or f"{moment.timestamp}:{moment.content}:{len(moment.media)}"
         if identity in seen:
             continue

@@ -84,6 +84,7 @@ class ContactProfile:
     remark: str = ""
     nickname: str = ""
     alias: str = ""
+    encrypt_username: str = ""
     avatar: AvatarReference | None = None
     is_personal: bool = False
 
@@ -430,6 +431,10 @@ def load_contact_profiles(account: AccountLocation, workspace: _Workspace) -> Pr
                     remark=_first_text(values, ("remark", "remark_name", "con_remark")),
                     nickname=_first_text(values, ("nick_name", "nickname", "display_name")),
                     alias=_first_text(values, ("alias", "user_alias")),
+                    encrypt_username=_first_text(
+                        values,
+                        ("encrypt_username", "encryptusername", "v3_username"),
+                    ),
                     avatar=avatar,
                     is_personal=_is_personal_contact(values, username),
                 )

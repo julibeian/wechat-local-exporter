@@ -53,9 +53,13 @@ jobs:
           python scripts/verify_packaged_update.py "dist/WeChat-Local-Exporter-v$version.exe" --kind executable
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build and verify Agent CLI download
+      - name: Build and verify bundled wce CLI directory
         shell: pwsh
-        run: ./scripts/build_cli.ps1 -Python (Get-Command python).Source -SkipTests
+        run: |
+          python -m PyInstaller --noconfirm --clean packaging/WeChat-Local-Exporter-CLI-Dir.spec
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/verify_cli.py dist/WeChat-Local-Exporter-CLI-Dir/wce.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Install Inno Setup
         run: choco install innosetup --yes --no-progress
@@ -89,6 +93,10 @@ jobs:
           $builtHash = (Get-FileHash -LiteralPath $builtExe -Algorithm SHA256).Hash
           $installedHash = (Get-FileHash -LiteralPath $installedExe -Algorithm SHA256).Hash
           if ($builtHash -ne $installedHash) { throw 'Installed executable hash does not match the build' }
+          $installedWce = Join-Path $installDir 'wce\wce.exe'
+          if (-not (Test-Path -LiteralPath $installedWce)) { throw 'Bundled wce.exe is missing' }
+          & $installedWce version *> $null
+          if ($LASTEXITCODE -ne 0) { throw "Bundled wce.exe version check failed: $($LASTEXITCODE)" }
           $selfTestDir = Join-Path $env:RUNNER_TEMP 'installed-self-test'
           $selfTest = Start-Process -FilePath $installedExe -ArgumentList @(
             '--self-test-offline', $selfTestDir
@@ -113,9 +121,7 @@ jobs:
           $installedHash = (Get-FileHash -LiteralPath $installedExe -Algorithm SHA256).Hash.ToLowerInvariant()
           $installerHash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
           $installerSize = (Get-Item -LiteralPath $installer).Length
-          $cliZip = "dist/cli-assets/wechatexporterCLI_v$version.zip"
-          if (-not (Test-Path -LiteralPath $cliZip)) { throw 'Verified CLI download asset is missing' }
-          $releaseFiles = @($installer, $cliZip)
+          $releaseFiles = @($installer)
           $notesFile = Join-Path $env:RUNNER_TEMP "release-notes-$tag.md"
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
@@ -129,7 +135,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Edited release verification could not be refreshed' }
             gh release edit $tag --notes-file $notesFile --latest
           } else {
-            python scripts/render_release_notes.py --tag $tag --output $notesFile --installed-exe-sha256 $installedHash --asset (Split-Path $installer -Leaf) --asset (Split-Path $cliZip -Leaf)
+            python scripts/render_release_notes.py --tag $tag --output $notesFile --installed-exe-sha256 $installedHash --asset (Split-Path $installer -Leaf)
             if ($LASTEXITCODE -ne 0) { throw 'Release notes generation failed' }
             gh release create $tag @releaseFiles --verify-tag --title "$tag" --notes-file $notesFile --latest
           }
@@ -138,6 +144,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Published release could not be verified' }
           $assets = @($published.assets)
           $obsoleteNames = @(
+            "wechatexporterCLI_v$version.zip",
             "WeChat-Local-Exporter-CLI-Windows-x64-v$version.zip",
             "WeChat-Local-Exporter-CLI-Windows-x64-v$version.zip.sha256",
             "WeChat-Local-Exporter-CLI-v$version.zip",
@@ -157,9 +164,6 @@ jobs:
           # Keep the legacy download URL for v1.6.0's exact-name updater.
           gh api --method PATCH "repos/$env:GITHUB_REPOSITORY/releases/assets/$($publishedInstaller[0].id)" -f "label=wechatexporter_v$version.exe" *> $null
           if ($LASTEXITCODE -ne 0) { throw 'Windows installer label could not be updated' }
-          $publishedCli = @($assets | Where-Object { $_.name -eq (Split-Path $cliZip -Leaf) })
-          gh api --method PATCH "repos/$env:GITHUB_REPOSITORY/releases/assets/$($publishedCli[0].id)" -f "label=命令行_wechatexporterCLI_v$version.zip" *> $null
-          if ($LASTEXITCODE -ne 0) { throw 'CLI label could not be updated' }
           foreach ($file in $releaseFiles) {
             $name = Split-Path $file -Leaf
             $matches = @($assets | Where-Object { $_.name -eq $name })

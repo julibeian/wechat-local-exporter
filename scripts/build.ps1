@@ -58,7 +58,15 @@ if ($LASTEXITCODE -ne 0) { throw "Packaged updater smoke test failed." }
 & $Python "scripts\verify_packaged_update.py" $portable --kind executable
 if ($LASTEXITCODE -ne 0) { throw "Packaged executable updater smoke test failed." }
 
-& (Join-Path $PSScriptRoot "build_cli.ps1") -Python $Python -SkipTests
+& $Python -m PyInstaller --noconfirm --clean "packaging\WeChat-Local-Exporter-CLI-Dir.spec"
+if ($LASTEXITCODE -ne 0) {
+    throw "Onedir CLI build failed with exit code $LASTEXITCODE."
+}
+$wceDirExe = (Resolve-Path "dist\WeChat-Local-Exporter-CLI-Dir\wce.exe").Path
+& $Python "scripts\verify_cli.py" $wceDirExe
+if ($LASTEXITCODE -ne 0) {
+    throw "Onedir CLI verification failed with exit code $LASTEXITCODE."
+}
 
 $iscc = @(
     "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",

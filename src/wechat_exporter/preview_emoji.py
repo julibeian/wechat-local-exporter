@@ -101,6 +101,7 @@ def render_native_face(label: str, pixels: int) -> Image.Image | None:
         return None
 
 
+@lru_cache(maxsize=1024)
 def preview_runs(text: str) -> tuple[tuple[str, str], ...]:
     runs: list[tuple[str, str]] = []
     for part, native in native_face_runs(text):
@@ -116,20 +117,54 @@ class ConversationEmojiCells:
         self.tree = tree
         self.style = ttk.Style(tree)
         self.cells: dict[str, tk.Canvas] = {}
+        self._pool: list[tk.Canvas] = []
+        self._cell_geom: dict[str, tuple[int, int, int, int]] = {}
+        self._cell_draw: dict[str, tuple[str, int, int, str, str, int]] = {}
         self._photos: dict[tuple[str, int], ImageTk.PhotoImage] = {}
         self._after: str | None = None
         self._closed = False
-        self._font = tkfont.Font(root=tree, font=self.style.lookup("Treeview", "font") or "TkDefaultFont")
+        self._font_spec = self.style.lookup("Treeview", "font") or "TkDefaultFont"
+        self._font = tkfont.Font(root=tree, font=self._font_spec)
+        self._pixels = max(12, round(self._font.metrics("linespace") * .85))
         self._scrollbar = scrollbar
         tree.configure(yscrollcommand=self._scroll_changed)
-        for event in ("<Configure>", "<Map>", "<Expose>", "<FocusIn>", "<FocusOut>",
+        for event in ("<Configure>", "<Map>", "<FocusIn>", "<FocusOut>",
                       "<<TreeviewSelect>>", "<KeyRelease>", "<ButtonRelease-1>"):
             tree.bind(event, self.refresh, add="+")
+        tree.bind("<Expose>", self._on_expose, add="+")
         tree.bind("<Destroy>", self._destroy, add="+")
+
+    def _on_expose(self, event: tk.Event) -> None:
+        if event.widget != self.tree or self._closed:
+            return
+        if not self.cells:
+            self.refresh()
+            return
+        iid = next(iter(self.cells))
+        box = self.tree.bbox(iid, "summary")
+        if not box:
+            self.refresh()
+            return
+        x, y, width, height = box
+        width = min(width, self.tree.winfo_width() - x - 1)
+        if self._cell_geom.get(iid) != (x, y, width, height):
+            self.refresh()
 
     def _scroll_changed(self, first: str, last: str) -> None:
         self._scrollbar.set(first, last)
-        self.refresh()
+        if not self._closed:
+            if self._after is not None:
+                self.tree.after_cancel(self._after)
+                self._after = None
+            self._paint()
+
+    def _sync_font_metrics(self) -> int:
+        spec = self.style.lookup("Treeview", "font") or "TkDefaultFont"
+        if spec != self._font_spec:
+            self._font_spec = spec
+            self._font.configure(**tkfont.Font(root=self.tree, font=spec).actual())
+            self._pixels = max(12, round(self._font.metrics("linespace") * .85))
+        return self._pixels
 
     def refresh(self, _event: tk.Event | None = None) -> None:
         if not self._closed and self._after is None:
@@ -142,8 +177,7 @@ class ConversationEmojiCells:
         visible: set[str] = set()
         selected = set(self.tree.selection())
         font = self._font
-        font.configure(**tkfont.Font(root=self.tree, font=self.style.lookup("Treeview", "font") or "TkDefaultFont").actual())
-        pixels = max(12, round(font.metrics("linespace") * .85))
+        pixels = self._sync_font_metrics()
         for iid in self.tree.get_children():
             box = self.tree.bbox(iid, "summary")
             if not box:
@@ -168,36 +202,52 @@ class ConversationEmojiCells:
                     foreground = self.tree.tag_configure(tag, "foreground") or foreground
             cell = self.cells.get(iid)
             if cell is None:
-                cell = tk.Canvas(self.tree, highlightthickness=0, borderwidth=0, takefocus=False)
-                self.cells[iid] = cell
-                for event in ("<ButtonPress-1>", "<ButtonRelease-1>", "<B1-Motion>",
-                              "<ButtonPress-3>", "<ButtonRelease-3>", "<MouseWheel>"):
-                    cell.bind(event, lambda e, sequence=event: self._forward(e, sequence))
-            cell.configure(background=background)
-            cell.place(x=x, y=y, width=width, height=height)
-            cell.delete("all")
-            cursor = 2
-            for part, kind in runs:
-                photo = None
-                if kind != "text":
-                    key = (part, pixels)
-                    photo = self._photos.get(key)
-                    if photo is None:
-                        bitmap = render_native_face(part, pixels) if kind == "native" else render_color_emoji(part, pixels)
-                        if bitmap is not None:
-                            photo = ImageTk.PhotoImage(bitmap, master=self.tree)
-                            self._photos[key] = photo
-                if photo is None:
-                    cell.create_text(cursor, height / 2, text=part, font=font,
-                                     anchor="w", fill=foreground)
-                    cursor += font.measure(part)
+                if self._pool:
+                    cell = self._pool.pop()
                 else:
-                    cell.create_image(cursor + pixels / 2, height / 2, image=photo)
-                    cursor += pixels + 1
-                if cursor >= width:
-                    break
+                    cell = tk.Canvas(self.tree, highlightthickness=0, borderwidth=0, takefocus=False)
+                    for event in ("<ButtonPress-1>", "<ButtonRelease-1>", "<B1-Motion>",
+                                  "<ButtonPress-3>", "<ButtonRelease-3>", "<MouseWheel>"):
+                        cell.bind(event, lambda e, sequence=event: self._forward(e, sequence))
+                self.cells[iid] = cell
+            geom = (x, y, width, height)
+            if self._cell_geom.get(iid) != geom:
+                cell.place(x=x, y=y, width=width, height=height)
+                self._cell_geom[iid] = geom
+            draw_key = (text, width, height, background, foreground, pixels)
+            if self._cell_draw.get(iid) != draw_key:
+                cell.configure(background=background)
+                cell.delete("all")
+                cursor = 2
+                for part, kind in runs:
+                    photo = None
+                    if kind != "text":
+                        key = (part, pixels)
+                        photo = self._photos.get(key)
+                        if photo is None:
+                            bitmap = render_native_face(part, pixels) if kind == "native" else render_color_emoji(part, pixels)
+                            if bitmap is not None:
+                                photo = ImageTk.PhotoImage(bitmap, master=self.tree)
+                                self._photos[key] = photo
+                    if photo is None:
+                        cell.create_text(cursor, height / 2, text=part, font=font,
+                                         anchor="w", fill=foreground)
+                        cursor += font.measure(part)
+                    else:
+                        cell.create_image(cursor + pixels / 2, height / 2, image=photo)
+                        cursor += pixels + 1
+                    if cursor >= width:
+                        break
+                self._cell_draw[iid] = draw_key
         for iid in set(self.cells) - visible:
-            self.cells.pop(iid).destroy()
+            cell = self.cells.pop(iid)
+            self._cell_geom.pop(iid, None)
+            self._cell_draw.pop(iid, None)
+            if len(self._pool) < 64:
+                cell.place_forget()
+                self._pool.append(cell)
+            else:
+                cell.destroy()
 
     def _forward(self, event: tk.Event, sequence: str) -> str:
         x = event.x + event.widget.winfo_x()
@@ -208,7 +258,8 @@ class ConversationEmojiCells:
         if sequence == "<MouseWheel>":
             kwargs["delta"] = event.delta
         self.tree.event_generate(sequence, **kwargs)
-        self.refresh()
+        if sequence != "<MouseWheel>":
+            self.refresh()
         return "break"
 
     def _destroy(self, event: tk.Event) -> None:
@@ -216,5 +267,8 @@ class ConversationEmojiCells:
             self._closed = True
             if self._after is not None:
                 self.tree.after_cancel(self._after)
+            self._pool.clear()
+            self._cell_geom.clear()
+            self._cell_draw.clear()
             self._photos.clear()
             self.cells.clear()

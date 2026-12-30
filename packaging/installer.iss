@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "1.6.1"
+  #define AppVersion "1.7.0"
 #endif
 
 #define AppName "微信聊天本地导出工具"
@@ -38,6 +38,7 @@ RestartApplications=no
 
 [Files]
 Source: "..\dist\{#ReleaseExeName}"; DestDir: "{app}"; DestName: "{#AppExeName}"; Flags: ignoreversion
+Source: "..\dist\WeChat-Local-Exporter-CLI-Dir\*"; DestDir: "{app}\wce"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\RELEASE_NOTES.md"; DestDir: "{app}"; Flags: ignoreversion
@@ -46,12 +47,14 @@ Source: "..\RELEASE_NOTES.md"; DestDir: "{app}"; Flags: ignoreversion
 ; Narrow legacy executable pattern; exports, settings and unrelated files are untouched.
 Type: files; Name: "{app}\WeChat-TXT-PDF-Exporter-v*.exe"
 Type: files; Name: "{autodesktop}\微信聊天 TXT-PDF 导出.lnk"
+Type: filesandordirs; Name: "{app}\wce"
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"
 Name: "{autodesktop}\{#DesktopShortcutName}"; Filename: "{app}\{#AppExeName}"
 
 [Run]
+Filename: "{app}\wce\wce.exe"; Parameters: "agent-setup"; Flags: runhidden waituntilterminated
 Filename: "{app}\{#AppExeName}"; Description: "立即启动 {#AppName}"; Flags: nowait postinstall skipifsilent
 
 [Code]

@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import struct
 import tempfile
+import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -434,10 +435,14 @@ class DecryptedWorkspace:
         self.root = Path(self._temp.name)
         self.encrypted_dir = self.root / "encrypted"
         self.decrypted_dir = self.root / "decrypted"
+        self._signatures: dict[str, dict[str, object]] = {}
+        self._refresh_lock = threading.RLock()
 
     def close(self) -> None:
-        self._temp.cleanup()
-        self.keys = DatabaseKeys({})
+        with self._refresh_lock:
+            self._signatures.clear()
+            self._temp.cleanup()
+            self.keys = DatabaseKeys({})
 
     def __enter__(self) -> DecryptedWorkspace:
         return self
@@ -455,26 +460,57 @@ class DecryptedWorkspace:
         *,
         progress: Callable[[str, float], None] | None = None,
     ) -> None:
-        selected = list(relative_paths) if relative_paths is not None else list(self.keys.paths())
-        total = max(1, len(selected))
-        for index, relative in enumerate(selected):
-            relative = _normalize_relative(relative)
-            if relative not in self.keys:
-                continue
-            source = self.db_dir / Path(relative.replace("\\", os.sep))
-            if not source.is_file():
-                continue
-            encrypted_copy = self.encrypted_dir / Path(relative.replace("\\", os.sep))
-            encrypted_copy.parent.mkdir(parents=True, exist_ok=True)
-            wal_copy = _copy_consistent_database_snapshot(source, encrypted_copy)
+        with self._refresh_lock:
+            selected = list(relative_paths) if relative_paths is not None else list(self.keys.paths())
+            total = max(1, len(selected))
+            for index, relative in enumerate(selected):
+                relative = _normalize_relative(relative)
+                if relative not in self.keys:
+                    continue
+                source = self.db_dir / Path(relative.replace("\\", os.sep))
+                if not source.is_file():
+                    continue
+                encrypted_copy = self.encrypted_dir / Path(relative.replace("\\", os.sep))
+                encrypted_copy.parent.mkdir(parents=True, exist_ok=True)
+                wal_copy, snapshot_signature = copy_consistent_database_snapshot(
+                    source,
+                    encrypted_copy,
+                )
 
-            destination = self.decrypted_path(relative)
-            decrypt_database(encrypted_copy, destination, self.keys[relative])
-            if wal_copy.is_file():
-                apply_wal(wal_copy, destination, self.keys[relative])
-            validate_sqlite(destination)
-            if progress:
-                progress(f"已准备 {relative}", (index + 1) / total)
+                destination = self.decrypted_path(relative)
+                decrypt_database(encrypted_copy, destination, self.keys[relative])
+                if wal_copy.is_file():
+                    apply_wal(wal_copy, destination, self.keys[relative])
+                validate_sqlite(destination)
+                self._signatures[relative] = snapshot_signature
+                if progress:
+                    progress(f"已准备 {relative}", (index + 1) / total)
+
+    def refresh_if_changed(self, relative_paths: Iterable[str]) -> bool:
+        """Re-decrypt requested databases when live DB/WAL/SHM signatures changed."""
+        with self._refresh_lock:
+            changed: list[str] = []
+            for relative in relative_paths:
+                normalized = _normalize_relative(relative)
+                if normalized not in self.keys:
+                    continue
+                source = self.db_dir / Path(normalized.replace("\\", os.sep))
+                if not source.is_file():
+                    continue
+                destination = self.decrypted_path(normalized)
+                try:
+                    current_signature = database_source_signature(source)
+                except OSError:
+                    continue
+                if (
+                    not destination.is_file()
+                    or self._signatures.get(normalized) != current_signature
+                ):
+                    changed.append(normalized)
+            if not changed:
+                return False
+            self.prepare(changed)
+            return True
 
 
 def _file_signature(path: Path) -> tuple[int, int]:
@@ -500,15 +536,45 @@ def _copy_consistent_database_snapshot(
     return wal_destination
 
 
-def database_source_signature(source: Path) -> dict[str, list[int] | None]:
-    """Return the cheap DB/WAL fingerprint used by the persistent cache."""
+def _read_header_hex(path: Path, size: int) -> str | None:
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(size)
+        return data.hex() if data else None
+    except OSError:
+        return None
 
-    database = _file_signature(source)
-    wal = _optional_file_signature(Path(str(source) + "-wal"))
-    return {
+
+def _build_source_signature(
+    database: tuple[int, int],
+    wal: tuple[int, int] | None,
+    wal_header: str | None = None,
+    shm_header: str | None = None,
+) -> dict[str, object]:
+    signature: dict[str, object] = {
         "database": [database[0], database[1]],
         "wal": [wal[0], wal[1]] if wal is not None else None,
     }
+    if wal_header is not None:
+        signature["wal_header"] = wal_header
+    if shm_header is not None:
+        signature["shm_header"] = shm_header
+    return signature
+
+
+def database_source_signature(source: Path) -> dict[str, object]:
+    """Return the DB/WAL/SHM fingerprint used by the persistent cache.
+
+    WeChat 4 (WCDB) pre-allocates WAL files and updates memory-mapped SHM
+    headers in place, so stat() alone can miss live committed writes.
+    """
+    wal_source = Path(str(source) + "-wal")
+    shm_source = Path(str(source) + "-shm")
+    database = _file_signature(source)
+    wal = _optional_file_signature(wal_source)
+    wal_header = _read_header_hex(wal_source, WAL_HEADER_SIZE) if wal is not None else None
+    shm_header = _read_header_hex(shm_source, 48)
+    return _build_source_signature(database, wal, wal_header, shm_header)
 
 
 def copy_consistent_database_snapshot(
@@ -516,27 +582,43 @@ def copy_consistent_database_snapshot(
     destination: Path,
     *,
     attempts: int = 4,
-) -> tuple[Path, dict[str, list[int] | None]]:
+) -> tuple[Path, dict[str, object]]:
     """Copy a stable encrypted DB/WAL pair and return its exact signature."""
     wal_source = Path(str(source) + "-wal")
+    shm_source = Path(str(source) + "-shm")
     wal_destination = Path(str(destination) + "-wal")
     for _ in range(attempts):
         try:
-            before = (_file_signature(source), _optional_file_signature(wal_source))
+            before_db = _file_signature(source)
+            before_wal = _optional_file_signature(wal_source)
+            before_wal_header = (
+                _read_header_hex(wal_source, WAL_HEADER_SIZE)
+                if before_wal is not None
+                else None
+            )
+            before_shm_header = _read_header_hex(shm_source, 48)
+            before = (before_db, before_wal, before_wal_header, before_shm_header)
+
             shutil.copyfile(source, destination)
-            if before[1] is not None:
+            if before_wal is not None:
                 shutil.copyfile(wal_source, wal_destination)
             elif wal_destination.exists():
                 wal_destination.unlink()
-            after = (_file_signature(source), _optional_file_signature(wal_source))
+
+            after_db = _file_signature(source)
+            after_wal = _optional_file_signature(wal_source)
+            after_wal_header = (
+                _read_header_hex(wal_source, WAL_HEADER_SIZE)
+                if after_wal is not None
+                else None
+            )
+            after_shm_header = _read_header_hex(shm_source, 48)
+            after = (after_db, after_wal, after_wal_header, after_shm_header)
         except FileNotFoundError:
             # A WAL can disappear during checkpointing; retry the whole pair.
             continue
         if before == after:
-            return wal_destination, {
-                "database": [before[0][0], before[0][1]],
-                "wal": [before[1][0], before[1][1]] if before[1] is not None else None,
-            }
+            return wal_destination, _build_source_signature(*before)
     raise RuntimeError(
         f"微信正在持续写入数据库，无法取得一致快照：{source.name}。请稍候后重试。"
     )

@@ -19,6 +19,9 @@ _FIELDS = {
     "dll_path": str, "dll_size": int, "dll_mtime_ns": int, "codec_rva": int,
     "last_update_check": float, "latest_version": str,
     "update_status": str, "dismissed_version": str,
+    "repo_stars": int, "last_repo_meta_check": float,
+    "star_clicked": int, "star_prompt_dismissed": int,
+    "completed_export_count": int, "last_update_error_kind": str,
 }
 _LOCK = threading.RLock()
 

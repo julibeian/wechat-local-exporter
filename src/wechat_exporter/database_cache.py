@@ -5,7 +5,11 @@ import ctypes
 import hashlib
 import json
 import os
+import re
+import shutil
+import sqlite3
 import tempfile
+import threading
 from collections.abc import Callable, Iterable
 from ctypes import wintypes
 from pathlib import Path
@@ -138,7 +142,8 @@ class AccountDatabaseCache:
         self.account = account
         self.identity = self._identity(account)
         digest = hashlib.sha256(self.identity.encode("utf-8")).hexdigest()[:32]
-        self.root = (root or app_data_dir() / _CACHE_FOLDER) / digest
+        self._cache_parent = Path(root) if root is not None else app_data_dir() / _CACHE_FOLDER
+        self.root = self._cache_parent / digest
         self.keys_path = self.root / "keys.dpapi"
         self.image_keys_path = self.root / "image-keys.dpapi"
         self.emoticon_key_path = self.root / "emoticon-key.dpapi"
@@ -338,6 +343,25 @@ class AccountDatabaseCache:
         )
 
 
+_MESSAGE_SHARD_RE = re.compile(r"message\\message_\d+\.db", re.IGNORECASE)
+
+
+def _message_tables_in_sqlite(path: Path) -> list[str]:
+    uri = f"file:{path.as_posix()}?mode=ro&immutable=1"
+    connection = None
+    try:
+        connection = sqlite3.connect(uri, uri=True)
+        rows = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND lower(name) LIKE 'msg_%'"
+        ).fetchall()
+        return sorted(str(row[0]).lower() for row in rows if row and row[0])
+    except (OSError, sqlite3.Error):
+        return []
+    finally:
+        if connection is not None:
+            connection.close()
+
+
 class PersistentDecryptedWorkspace:
     """Reusable per-account SQLite snapshots with incremental refresh."""
 
@@ -357,18 +381,42 @@ class PersistentDecryptedWorkspace:
         self.identity = identity
         self.reused_count = 0
         self.refreshed_count = 0
+        self._temp_fallbacks: list[tempfile.TemporaryDirectory[str]] = []
+        self._override_paths: dict[str, Path] = {}
+        self._refresh_lock = threading.RLock()
 
     def close(self) -> None:
-        self.keys = DatabaseKeys({})
+        with self._refresh_lock:
+            self.keys = DatabaseKeys({})
+            self._override_paths.clear()
+            for temp_dir in self._temp_fallbacks:
+                try:
+                    temp_dir.cleanup()
+                except OSError:
+                    pass
+            self._temp_fallbacks.clear()
 
     def decrypted_path(self, relative_path: str | Path) -> Path:
-        normalized = Path(str(relative_path).replace("\\", os.sep).lstrip("/\\"))
+        raw_norm = str(relative_path).replace("/", "\\").lstrip("\\")
+        override = self._override_paths.get(raw_norm)
+        if override is not None:
+            return override
+        normalized = Path(raw_norm.replace("\\", os.sep))
         destination = (self.decrypted_dir / normalized).resolve()
         if not destination.is_relative_to(self.decrypted_dir.resolve()):
             raise ValueError("数据库缓存路径越界。")
         return destination
 
     def prepare(
+        self,
+        relative_paths: Iterable[str] | None = None,
+        *,
+        progress: Callable[[str, float], None] | None = None,
+    ) -> None:
+        with self._refresh_lock:
+            self._prepare_locked(relative_paths, progress=progress)
+
+    def _prepare_locked(
         self,
         relative_paths: Iterable[str] | None = None,
         *,
@@ -387,6 +435,7 @@ class PersistentDecryptedWorkspace:
                 continue
             source = self.db_dir / Path(normalized.replace("\\", os.sep))
             destination = self.decrypted_path(normalized)
+            is_message_shard = bool(_MESSAGE_SHARD_RE.fullmatch(normalized))
             current_signature = database_source_signature(source)
             cached_entry = entries.get(normalized)
             if (
@@ -396,6 +445,8 @@ class PersistentDecryptedWorkspace:
             ):
                 try:
                     validate_sqlite(destination)
+                    if is_message_shard and not isinstance(cached_entry.get("tables"), list):
+                        cached_entry["tables"] = _message_tables_in_sqlite(destination)
                     self.reused_count += 1
                     if progress:
                         progress(f"已复用缓存 {normalized}", (index + 1) / total)
@@ -421,11 +472,202 @@ class PersistentDecryptedWorkspace:
                     apply_wal(wal_copy, decrypted_copy, self.keys[normalized])
                 validate_sqlite(decrypted_copy)
                 os.replace(decrypted_copy, destination)
-            entries[normalized] = {"signature": snapshot_signature}
+            entry_data: dict[str, object] = {"signature": snapshot_signature}
+            if is_message_shard:
+                entry_data["tables"] = _message_tables_in_sqlite(destination)
+            entries[normalized] = entry_data
             self.refreshed_count += 1
             if progress:
                 progress(f"已刷新缓存 {normalized}", (index + 1) / total)
         self._write_manifest(manifest)
+
+    def prepare_fast(
+        self,
+        relative_paths: Iterable[str],
+        *,
+        validate_reused: bool = False,
+    ) -> None:
+        """Selectively sync only requested shards without blocking on a locked GUI cache."""
+        with self._refresh_lock:
+            self._prepare_fast_locked(
+                relative_paths,
+                validate_reused=validate_reused,
+            )
+
+    def refresh_if_changed(self, relative_paths: Iterable[str]) -> bool:
+        """Refresh only requested cached databases whose live DB/WAL/SHM signature changed."""
+        with self._refresh_lock:
+            normalized_paths = [
+                str(relative).replace("/", "\\").lstrip("\\")
+                for relative in relative_paths
+            ]
+            normalized_paths = [relative for relative in normalized_paths if relative in self.keys]
+            if not normalized_paths:
+                return False
+            entries = self._read_manifest().get("entries", {})
+            if not isinstance(entries, dict):
+                entries = {}
+            changed: list[str] = []
+            for normalized in normalized_paths:
+                source = self.db_dir / Path(normalized.replace("\\", os.sep))
+                if not source.is_file():
+                    continue
+                destination = self.decrypted_path(normalized)
+                try:
+                    current_signature = database_source_signature(source)
+                except OSError:
+                    continue
+                cached_entry = entries.get(normalized)
+                if (
+                    not isinstance(cached_entry, dict)
+                    or cached_entry.get("signature") != current_signature
+                    or not destination.is_file()
+                    or destination.stat().st_size < 4096
+                ):
+                    changed.append(normalized)
+            if not changed:
+                return False
+            self._prepare_fast_locked(changed, validate_reused=False)
+            return True
+
+    def _prepare_fast_locked(
+        self,
+        relative_paths: Iterable[str],
+        *,
+        validate_reused: bool = False,
+    ) -> None:
+        selected = [
+            str(relative).replace("/", "\\").lstrip("\\")
+            for relative in relative_paths
+        ]
+        selected = [relative for relative in selected if relative in self.keys]
+        if not selected:
+            return
+        manifest = self._read_manifest()
+        entries = manifest.setdefault("entries", {})
+        assert isinstance(entries, dict)
+        manifest_dirty = False
+        for normalized in selected:
+            source = self.db_dir / Path(normalized.replace("\\", os.sep))
+            if not source.is_file():
+                continue
+            destination = (self.decrypted_dir / Path(normalized.replace("\\", os.sep))).resolve()
+            if not destination.is_relative_to(self.decrypted_dir.resolve()):
+                raise ValueError("数据库缓存路径越界。")
+            is_message_shard = bool(_MESSAGE_SHARD_RE.fullmatch(normalized))
+            current_signature = database_source_signature(source)
+            cached_entry = entries.get(normalized)
+            if (
+                isinstance(cached_entry, dict)
+                and cached_entry.get("signature") == current_signature
+                and destination.is_file()
+            ):
+                try:
+                    if destination.stat().st_size >= 4096:
+                        if validate_reused:
+                            validate_sqlite(destination)
+                        self._override_paths.pop(normalized, None)
+                        if is_message_shard and not isinstance(cached_entry.get("tables"), list):
+                            cached_entry["tables"] = _message_tables_in_sqlite(destination)
+                            manifest_dirty = True
+                        self.reused_count += 1
+                        continue
+                except (OSError, ValueError):
+                    pass
+
+            temp_dir: tempfile.TemporaryDirectory[str] = tempfile.TemporaryDirectory(
+                prefix="fast-refresh-"
+            )
+            kept_temp = False
+            try:
+                temporary_root = Path(temp_dir.name)
+                encrypted_copy = temporary_root / "encrypted.db"
+                wal_copy, snapshot_signature = copy_consistent_database_snapshot(
+                    source,
+                    encrypted_copy,
+                )
+                decrypted_copy = temporary_root / "decrypted.db"
+                decrypt_database(
+                    encrypted_copy,
+                    decrypted_copy,
+                    self.keys[normalized],
+                )
+                if wal_copy.is_file():
+                    apply_wal(wal_copy, decrypted_copy, self.keys[normalized])
+                validate_sqlite(decrypted_copy)
+                tables = _message_tables_in_sqlite(decrypted_copy) if is_message_shard else None
+                try:
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    with tempfile.NamedTemporaryFile(
+                        dir=destination.parent,
+                        prefix="publish-",
+                        suffix=".tmp",
+                        delete=False,
+                    ) as stage:
+                        stage_path = Path(stage.name)
+                    try:
+                        shutil.copyfile(decrypted_copy, stage_path)
+                        os.replace(stage_path, destination)
+                    except BaseException:
+                        try:
+                            stage_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        raise
+                    self._override_paths.pop(normalized, None)
+                    entry_data: dict[str, object] = {"signature": snapshot_signature}
+                    if tables is not None:
+                        entry_data["tables"] = tables
+                    entries[normalized] = entry_data
+                    manifest_dirty = True
+                except (PermissionError, OSError):
+                    # GUI or another reader currently locks destination; serve our
+                    # validated private snapshot instead of failing with BUSY.
+                    self._temp_fallbacks.append(temp_dir)
+                    self._override_paths[normalized] = decrypted_copy
+                    kept_temp = True
+                self.refreshed_count += 1
+            finally:
+                if not kept_temp:
+                    try:
+                        temp_dir.cleanup()
+                    except OSError:
+                        pass
+        if manifest_dirty:
+            try:
+                self._write_manifest(manifest)
+            except (PermissionError, OSError):
+                pass
+
+    def shards_for_conversation(self, conversation_username: str) -> list[str]:
+        """Prune unchanged message shards known not to hold this conversation's table."""
+        expected_table = (
+            "msg_" + hashlib.md5(conversation_username.encode("utf-8")).hexdigest().lower()
+        )
+        entries = self._read_manifest().get("entries", {})
+        if not isinstance(entries, dict):
+            entries = {}
+        message_shards = sorted(
+            path for path in self.keys.paths() if _MESSAGE_SHARD_RE.fullmatch(path)
+        )
+        selected: list[str] = []
+        for relative in message_shards:
+            source = self.db_dir / Path(relative.replace("\\", os.sep))
+            if not source.is_file():
+                continue
+            cached = entries.get(relative)
+            destination = self.decrypted_path(relative)
+            if (
+                isinstance(cached, dict)
+                and cached.get("signature") == database_source_signature(source)
+                and isinstance(cached.get("tables"), list)
+                and destination.is_file()
+            ):
+                if expected_table in cached["tables"]:
+                    selected.append(relative)
+            else:
+                selected.append(relative)
+        return selected
 
     def _read_manifest(self) -> dict[str, object]:
         try:

@@ -13,6 +13,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -35,6 +36,9 @@ _HOSTS = {"api.github.com", "github.com", "release-assets.githubusercontent.com"
           "objects.githubusercontent.com"}
 _RELEASES_API_URL = (
     "https://api.github.com/repos/julibeian/wechat-local-exporter/releases?per_page=30"
+)
+_REPO_API_URL = (
+    "https://api.github.com/repos/julibeian/wechat-local-exporter"
 )
 _TRUSTED_PROJECT_URLS = (
     PROJECT_URL,
@@ -130,6 +134,24 @@ class UpdateSource(Protocol):
                  cancelled: threading.Event | None = None) -> "DownloadedUpdate": ...
 
 
+@dataclass(frozen=True, slots=True)
+class RepoMetadata:
+    stars: int
+    html_url: str = PROJECT_URL
+    issues_url: str = f"{PROJECT_URL}/issues"
+    releases_url: str = f"{PROJECT_URL}/releases"
+
+
+def _classify_update_error(error: BaseException) -> str:
+    if isinstance(error, HTTPError):
+        return "rate_limit" if error.code in (403, 429) else "http"
+    if isinstance(error, (TimeoutError, URLError, OSError)):
+        return "network"
+    if isinstance(error, (ValueError, UserFacingError)):
+        return "validation"
+    return "unknown"
+
+
 @dataclass(frozen=True)
 class DownloadedUpdate:
     path: Path
@@ -217,6 +239,25 @@ class GitHubSource:
         if not result:
             raise ValueError("未取得正式版本信息")
         return tuple(sorted(result, key=lambda r: version_tuple(r.version), reverse=True))
+
+    def repo_metadata(self) -> RepoMetadata:
+        raw = json.loads(_read_bounded(_REPO_API_URL, self.opener, 256 * 1024))
+        if not isinstance(raw, dict):
+            raise ValueError("仓库信息格式无效")
+        stars = raw.get("stargazers_count")
+        if type(stars) is not int or stars < 0:
+            raise ValueError("仓库星标计数无效")
+        html_url = raw.get("html_url")
+        if isinstance(html_url, str) and html_url.rstrip("/") in _TRUSTED_PROJECT_URLS:
+            resolved_url = html_url.rstrip("/")
+        else:
+            resolved_url = PROJECT_URL
+        return RepoMetadata(
+            stars=stars,
+            html_url=resolved_url,
+            issues_url=f"{resolved_url}/issues",
+            releases_url=f"{resolved_url}/releases",
+        )
 
     def download(self, release: Release, kind: str, *, progress=None,
                  cancelled: threading.Event | None = None) -> DownloadedUpdate:
@@ -357,6 +398,7 @@ class CheckResult:
     status: str  # latest / available / unavailable
     latest_version: str = ""
     releases: tuple[Release, ...] = ()
+    error_kind: str = ""
 
     @property
     def text(self) -> str:
@@ -365,6 +407,15 @@ class CheckResult:
         if self.status == "latest":
             return "✓ 已是最新版本"
         return "暂时无法检查更新"
+
+    @property
+    def routing_hint(self) -> str:
+        if self.status == "unavailable" and self.error_kind in {"network", "rate_limit"}:
+            return (
+                f"当前网络暂时无法直连 GitHub；无论安装包来自下载还是拷贝，"
+                f"都可在可访问网络后自动检查更新，或访问官方仓库：{PROJECT_URL}"
+            )
+        return ""
 
 
 class UpdateManager:
@@ -379,11 +430,37 @@ class UpdateManager:
     def cached_result(self) -> CheckResult:
         latest = self.config.get("latest_version", "")
         status = self.config.get("update_status", "unavailable")
+        error_kind = self.config.get("last_update_error_kind", "") if status == "unavailable" else ""
         try:
             status = ("available" if version_tuple(latest) > version_tuple(self.current_version) else "latest") if status != "unavailable" else status
         except ValueError:
-            return CheckResult("unavailable")
-        return CheckResult(status, latest)
+            return CheckResult("unavailable", error_kind=error_kind)
+        return CheckResult(status, latest, error_kind=error_kind)
+
+    def cached_repo_metadata(self) -> RepoMetadata | None:
+        stars = self.config.get("repo_stars")
+        if type(stars) is int and stars >= 0:
+            return RepoMetadata(stars=stars)
+        return None
+
+    def refresh_repo_metadata(self, *, automatic: bool = True) -> RepoMetadata | None:
+        with self._lock:
+            now = self.now()
+            last = self.config.get("last_repo_meta_check", 0)
+            if automatic and last and now - last < CHECK_INTERVAL:
+                return self.cached_repo_metadata()
+            self.config.set(last_repo_meta_check=float(now))
+            for source in self.sources:
+                fetcher = getattr(source, "repo_metadata", None)
+                if not callable(fetcher):
+                    continue
+                try:
+                    meta = fetcher()
+                    self.config.set(repo_stars=meta.stars)
+                    return meta
+                except Exception:
+                    continue
+            return self.cached_repo_metadata()
 
     def check(self, *, automatic: bool = True) -> CheckResult:
         with self._lock:
@@ -398,19 +475,25 @@ class UpdateManager:
                     return self.result
             else:
                 self.config.set(last_update_check=float(now))
+            last_error_kind = ""
             for source in self.sources:
                 try:
                     releases = source.releases()
                     latest = max(releases, key=lambda r: version_tuple(r.version)).version
                     status = "available" if version_tuple(latest) > version_tuple(self.current_version) else "latest"
                     self.source = source
-                    self.result = CheckResult(status, latest, releases)
-                    self.config.set(latest_version=latest, update_status=status)
+                    self.result = CheckResult(status, latest, releases, error_kind="")
+                    self.config.set(
+                        latest_version=latest,
+                        update_status=status,
+                        last_update_error_kind="",
+                    )
                     return self.result
-                except Exception:
+                except Exception as error:
+                    last_error_kind = _classify_update_error(error)
                     continue
-            self.config.set(update_status="unavailable")
-            self.result = CheckResult("unavailable", releases=self.result.releases)
+            self.config.set(update_status="unavailable", last_update_error_kind=last_error_kind)
+            self.result = CheckResult("unavailable", releases=self.result.releases, error_kind=last_error_kind)
             return self.result
 
     def should_show_banner(self) -> bool:

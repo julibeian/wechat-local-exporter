@@ -141,6 +141,7 @@ def test_collect_required_databases_includes_moments_but_skips_voice_media(tmp_p
         db_dir / "session" / "session.db",
         db_dir / "message" / "message_0.db",
         db_dir / "message" / "media_0.db",
+        db_dir / "message" / "biz_message_0.db",
         db_dir / "sns" / "sns.db",
         db_dir / "head_image" / "head_image.db",
     )
@@ -148,13 +149,16 @@ def test_collect_required_databases_includes_moments_but_skips_voice_media(tmp_p
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(bytes(PAGE_SIZE))
 
-    assert {target.relative_path for target in collect_required_databases(db_dir)} == {
+    collected = {target.relative_path for target in collect_required_databases(db_dir)}
+    assert collected == {
         "contact\\contact.db",
         "session\\session.db",
         "message\\message_0.db",
         "sns\\sns.db",
         "head_image\\head_image.db",
     }
+    assert "message\\media_0.db" not in collected
+    assert "message\\biz_message_0.db" not in collected
 
 
 @pytest.mark.parametrize("extra_missing", [False, True])
